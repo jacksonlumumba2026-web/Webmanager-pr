@@ -119,6 +119,59 @@ function isBinaryBuffer(fileName: string, bytes: Buffer): boolean {
   return !Buffer.from(decoded, 'utf8').equals(bytes);
 }
 
+// Commit every changed file in ONE commit. Unchanged files are skipped.
+async function commitFilesAsOne(
+  token: string,
+  owner: string,
+  name: string,
+  branch: string,
+  files: { path: string; name: string; content: string }[],
+  message: string
+): Promise<string> {
+  const api = `/repos/${owner}/${name}`;
+  const refPath = branch.split('/').map(encodeURIComponent).join('/');
+  const ref = await githubApiFetch<{ object: { sha: string } }>(token, `${api}/git/ref/heads/${refPath}`);
+  const headSha = ref.object.sha;
+  const head = await githubApiFetch<{ tree: { sha: string } }>(token, `${api}/git/commits/${headSha}`);
+  const remote = await githubApiFetch<{ tree: { path: string; sha: string; mode: string; type: string }[] }>(
+    token,
+    `${api}/git/trees/${head.tree.sha}?recursive=1`
+  );
+  const existing = new Map(remote.tree.filter((t) => t.type === 'blob').map((t) => [t.path, t]));
+
+  const entries: { path: string; mode: string; type: 'blob'; sha: string }[] = [];
+  for (const file of files) {
+    const filePath = file.path.replace(/^\/+/, '');
+    const content = toGitHubBase64Content(file.name, file.content);
+    const bytes = Buffer.from(content, 'base64');
+    const localSha = crypto.createHash('sha1').update(`blob ${bytes.length}\0`).update(bytes).digest('hex');
+    const current = existing.get(filePath);
+    if (current?.sha === localSha) continue;
+
+    const blob = await githubApiFetch<{ sha: string }>(token, `${api}/git/blobs`, {
+      method: 'POST',
+      body: JSON.stringify({ content, encoding: 'base64' }),
+    });
+    entries.push({ path: filePath, mode: current?.mode || '100644', type: 'blob', sha: blob.sha });
+  }
+
+  if (entries.length === 0) return headSha;
+
+  const tree = await githubApiFetch<{ sha: string }>(token, `${api}/git/trees`, {
+    method: 'POST',
+    body: JSON.stringify({ base_tree: head.tree.sha, tree: entries }),
+  });
+  const commit = await githubApiFetch<{ sha: string }>(token, `${api}/git/commits`, {
+    method: 'POST',
+    body: JSON.stringify({ message, tree: tree.sha, parents: [headSha] }),
+  });
+  await githubApiFetch(token, `${api}/git/refs/heads/${refPath}`, {
+    method: 'PATCH',
+    body: JSON.stringify({ sha: commit.sha, force: false }),
+  });
+  return commit.sha;
+}
+
 function toGitHubBase64Content(fileName: string, storedContent: string): string {
   if (isDataUrlPayload(storedContent) || isBinaryImageFile(fileName) || isKnownBinaryExtension(fileName)) {
     const buf = decodeBinaryAssetBuffer(storedContent);
@@ -3305,40 +3358,27 @@ app.post('/api/websites/:id/repository/commit', requireAuth, async (req: AuthReq
     let activeBranch = resolvedBranch.branch;
     let lastSha = repo.lastCommitSha || '';
 
-    for (let idx = 0; idx < files.length; idx++) {
-      const file = files[idx];
-      const encodedPath = encodeGitHubRepoPath(file.path);
-      let existingSha: string | undefined;
-      if (activeBranch) {
-        try {
-          const existing = await githubApiFetch<{ sha: string }>(
-            conn.token,
-            `/repos/${repo.repoOwner}/${repo.repoName}/contents/${encodedPath}?ref=${encodeURIComponent(activeBranch)}`
-          );
-          existingSha = existing.sha;
-        } catch {
-          existingSha = undefined;
-        }
-      }
-
-      const result = await githubApiFetch<{ commit: { sha: string } }>(
-        conn.token,
-        `/repos/${repo.repoOwner}/${repo.repoName}/contents/${encodedPath}`,
-        {
-          method: 'PUT',
-          body: JSON.stringify({
-            message: commitMessage,
-            content: toGitHubBase64Content(file.name, file.content),
-            ...(activeBranch ? { branch: activeBranch } : {}),
-            ...(existingSha ? { sha: existingSha } : {}),
-          }),
-        }
-      );
-      lastSha = result.commit.sha;
-      if (!activeBranch) {
+      if (!activeBranch && files.length > 0) {
+        // Empty repository: the first file creates the branch.
+        const first = files[0];
+        await githubApiFetch(
+          conn.token,
+          `/repos/${repo.repoOwner}/${repo.repoName}/contents/${encodeGitHubRepoPath(first.path)}`,
+          {
+            method: 'PUT',
+            body: JSON.stringify({ message: commitMessage, content: toGitHubBase64Content(first.name, first.content) }),
+          }
+        );
         activeBranch = resolvedBranch.defaultBranch;
       }
-    }
+      lastSha = await commitFilesAsOne(
+        conn.token,
+        repo.repoOwner,
+        repo.repoName,
+        activeBranch || resolvedBranch.defaultBranch,
+        files,
+        commitMessage
+      );
 
     await db
       .update(websiteRepositories)
@@ -3718,39 +3758,27 @@ app.post(
         deployment.logOutput +
         `Pushing ${files.length} files to ${repo.repoOwner}/${repo.repoName}@${effectiveBranch}...\n`;
 
-      for (const file of files) {
-        const encodedPath = encodeGitHubRepoPath(file.path);
-        let existingSha: string | undefined;
-        if (activeBranch) {
-          try {
-            const existing = await githubApiFetch<{ sha: string }>(
-              conn.token,
-              `/repos/${repo.repoOwner}/${repo.repoName}/contents/${encodedPath}?ref=${encodeURIComponent(activeBranch)}`
-            );
-            existingSha = existing.sha;
-          } catch {
-            existingSha = undefined;
-          }
-        }
-
-        const commitRes = await githubApiFetch<{ commit: { sha: string } }>(
+      if (!activeBranch && files.length > 0) {
+        // Empty repository: the first file creates the branch.
+        const first = files[0];
+        await githubApiFetch(
           conn.token,
-          `/repos/${repo.repoOwner}/${repo.repoName}/contents/${encodedPath}`,
+          `/repos/${repo.repoOwner}/${repo.repoName}/contents/${encodeGitHubRepoPath(first.path)}`,
           {
             method: 'PUT',
-            body: JSON.stringify({
-              message: `Publish ${file.path} via WebManager Pro`,
-              content: toGitHubBase64Content(file.name, file.content),
-              ...(activeBranch ? { branch: activeBranch } : {}),
-              ...(existingSha ? { sha: existingSha } : {}),
-            }),
+            body: JSON.stringify({ message: `Publish ${website.name} via WebManager Pro`, content: toGitHubBase64Content(first.name, first.content) }),
           }
         );
-        lastSha = commitRes.commit.sha;
-        if (!activeBranch) {
-          activeBranch = resolvedBranch.defaultBranch;
-        }
+        activeBranch = resolvedBranch.defaultBranch;
       }
+      lastSha = await commitFilesAsOne(
+        conn.token,
+        repo.repoOwner,
+        repo.repoName,
+        activeBranch || resolvedBranch.defaultBranch,
+        files,
+        `Publish ${website.name} via WebManager Pro`
+      );
 
       if (config && config.branch !== effectiveBranch) {
         await db
