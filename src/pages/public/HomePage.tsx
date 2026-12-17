@@ -1,5 +1,5 @@
 import { Link } from 'react-router-dom';
-import { ArrowRight, Code2, FolderGit2, Globe, Shield } from 'lucide-react';
+import { ArrowRight, Code2, FolderGit2, Globe, PlayCircle, Shield } from 'lucide-react';
 import { PublicLayout } from '../../components/layouts/PublicLayout.tsx';
 import { useAuth } from '../../context/AuthContext.tsx';
 
@@ -36,10 +36,11 @@ export function HomePage() {
                 Explore Features
               </Link>
               <Link
-                to="/contact"
-                className="text-sm font-medium text-slate-600 hover:text-slate-900 px-2 py-2 whitespace-nowrap"
+                to="/tutorial"
+                className="inline-flex items-center gap-1.5 text-sm font-medium text-blue-700 hover:text-blue-800 px-2 py-2 whitespace-nowrap"
               >
-                Contact Us
+                <PlayCircle className="w-4 h-4" />
+                <span>Watch Tutorial</span>
               </Link>
             </div>
           </div>

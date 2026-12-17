@@ -7,8 +7,8 @@ import { PWAInstallButton } from '../common/PWAInstallButton.tsx';
 const NAV_ITEMS = [
   { label: 'Home', to: '/' },
   { label: 'Features', to: '/features' },
+  { label: 'Tutorial', to: '/tutorial' },
   { label: 'Pricing', to: '/pricing' },
-  { label: 'About', to: '/about' },
   { label: 'Contact', to: '/contact' },
 ];
 
@@ -116,24 +116,30 @@ export function PublicLayout({ children }: { children: React.ReactNode }) {
             <p className="text-xs font-semibold text-slate-900">Platform</p>
             <ul className="space-y-2 text-sm text-slate-600">
               <li><Link to="/features" className="hover:text-slate-900">Features</Link></li>
+              <li><Link to="/tutorial" className="hover:text-slate-900">Video Tutorial</Link></li>
               <li><Link to="/pricing" className="hover:text-slate-900">Pricing</Link></li>
               <li><Link to="/about" className="hover:text-slate-900">About</Link></li>
               <li><Link to="/contact" className="hover:text-slate-900">Contact</Link></li>
             </ul>
           </div>
           <div className="space-y-3">
-            <p className="text-xs font-semibold text-slate-900">Access</p>
+            <p className="text-xs font-semibold text-slate-900">Access &amp; Legal</p>
             <ul className="space-y-2 text-sm text-slate-600">
               <li><Link to="/login" className="hover:text-slate-900">Client Login</Link></li>
               <li><Link to="/register" className="hover:text-slate-900">Create Agency Workspace</Link></li>
-              <li><Link to="/login" className="hover:text-slate-900">Staff Sign In</Link></li>
+              <li><Link to="/terms" className="hover:text-slate-900">Terms of Service</Link></li>
+              <li><Link to="/privacy" className="hover:text-slate-900">Privacy Policy</Link></li>
             </ul>
           </div>
         </div>
         <div className="border-t border-slate-200">
           <div className="max-w-7xl mx-auto px-6 py-5 flex flex-col sm:flex-row items-center justify-between gap-4 text-xs text-slate-500">
             <span>© {new Date().getFullYear()} WebManager Pro. All rights reserved.</span>
-            <span>White-label agency infrastructure · Multi-tenant PostgreSQL security</span>
+            <div className="flex items-center gap-4">
+              <Link to="/terms" className="hover:text-slate-800">Terms</Link>
+              <Link to="/privacy" className="hover:text-slate-800">Privacy</Link>
+              <span>Multi-tenant PostgreSQL security</span>
+            </div>
           </div>
         </div>
       </footer>

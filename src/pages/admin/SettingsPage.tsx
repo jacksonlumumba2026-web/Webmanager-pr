@@ -1,5 +1,7 @@
 import React, { useCallback, useEffect, useState } from 'react';
-import { Copy, FolderGit2, Mail, Send, Unlink } from 'lucide-react';
+import { Link } from 'react-router-dom';
+import { Activity, Copy, ExternalLink, FolderGit2, Mail, Send, Unlink } from 'lucide-react';
+import { TwoFactorSettingsCard } from '../../components/auth/TwoFactorSettingsCard.tsx';
 import { DashboardLayout } from '../../components/layouts/DashboardLayout.tsx';
 import { useAuth } from '../../context/AuthContext.tsx';
 import { apiRequest } from '../../services/api.ts';
@@ -14,6 +16,14 @@ export function SettingsPage() {
   const [accentColor, setAccentColor] = useState(organization?.accentColor || '#1D4ED8');
   const [supportEmail, setSupportEmail] = useState(organization?.supportEmail || '');
   const [customDomain, setCustomDomain] = useState(organization?.customDomain || '');
+  const [country, setCountry] = useState(organization?.country || 'KE');
+  const [currency, setCurrency] = useState(organization?.currency || 'KES');
+  const [timezone, setTimezone] = useState(organization?.timezone || 'Africa/Nairobi');
+  const [language, setLanguage] = useState(organization?.language || 'en');
+  const [dateFormat, setDateFormat] = useState(organization?.dateFormat || 'YYYY-MM-DD');
+  const [whiteLabelEnabled, setWhiteLabelEnabled] = useState(
+    organization?.whiteLabelEnabled ?? true
+  );
 
   const [fullName, setFullName] = useState(profile?.fullName || '');
   const [phone, setPhone] = useState(profile?.phone || '');
@@ -29,11 +39,34 @@ export function SettingsPage() {
   const [testingEmail, setTestingEmail] = useState(false);
   const [testEmailTo, setTestEmailTo] = useState(profile?.email || '');
   const [testEmailResult, setTestEmailResult] = useState<{ ok: boolean; text: string } | null>(null);
+  const [resendingVerification, setResendingVerification] = useState(false);
   const [savingBrand, setSavingBrand] = useState(false);
   const [savingProfile, setSavingProfile] = useState(false);
   const [savingPassword, setSavingPassword] = useState(false);
   const [message, setMessage] = useState<string | null>(null);
   const [error, setError] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!organization) return;
+    setOrgName(organization.name || '');
+    setBrandLogoUrl(organization.brandLogoUrl || '');
+    setPrimaryColor(organization.primaryColor || '#0F172A');
+    setAccentColor(organization.accentColor || '#1D4ED8');
+    setSupportEmail(organization.supportEmail || '');
+    setCustomDomain(organization.customDomain || '');
+    setCountry(organization.country || 'KE');
+    setCurrency(organization.currency || 'KES');
+    setTimezone(organization.timezone || 'Africa/Nairobi');
+    setLanguage(organization.language || 'en');
+    setDateFormat(organization.dateFormat || 'YYYY-MM-DD');
+    setWhiteLabelEnabled(organization.whiteLabelEnabled ?? true);
+  }, [organization]);
+
+  useEffect(() => {
+    if (!profile) return;
+    setFullName(profile.fullName || '');
+    setPhone(profile.phone || '');
+  }, [profile]);
 
   const loadGitHubStatus = useCallback(async () => {
     try {
@@ -80,14 +113,41 @@ export function SettingsPage() {
           accentColor,
           supportEmail,
           customDomain,
+          country,
+          currency,
+          timezone,
+          language,
+          dateFormat,
+          whiteLabelEnabled,
         }),
       });
       await refreshMe();
-      setMessage('White-label organization settings saved.');
+      setMessage('Workspace branding and localization settings saved.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save branding.');
     } finally {
       setSavingBrand(false);
+    }
+  };
+
+  const handleResendVerification = async () => {
+    setResendingVerification(true);
+    setError(null);
+    setMessage(null);
+    try {
+      const res = await apiRequest<{ message?: string; verifyPath?: string; emailSent?: boolean }>(
+        '/api/auth/resend-verification',
+        { method: 'POST' }
+      );
+      setMessage(
+        res.verifyPath && !res.emailSent
+          ? `${res.message || 'Verification link ready'}: ${window.location.origin}${res.verifyPath}`
+          : res.message || 'Verification email sent.'
+      );
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to resend verification email.');
+    } finally {
+      setResendingVerification(false);
     }
   };
 
@@ -315,14 +375,81 @@ export function SettingsPage() {
                   />
                 </div>
               </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Default Currency</label>
+                <select
+                  value={currency}
+                  onChange={(e) => setCurrency(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                >
+                  <option value="KES">KES (KSh) — Kenyan Shilling</option>
+                  <option value="USD">USD ($) — US Dollar</option>
+                  <option value="NGN">NGN (₦) — Nigerian Naira</option>
+                  <option value="GHS">GHS (₵) — Ghanaian Cedi</option>
+                  <option value="ZAR">ZAR (R) — South African Rand</option>
+                  <option value="EUR">EUR (€) — Euro</option>
+                  <option value="GBP">GBP (£) — British Pound</option>
+                  <option value="CAD">CAD ($) — Canadian Dollar</option>
+                  <option value="AUD">AUD ($) — Australian Dollar</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Country / Region</label>
+                <input
+                  type="text"
+                  maxLength={8}
+                  value={country}
+                  onChange={(e) => setCountry(e.target.value.toUpperCase())}
+                  className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
+                  placeholder="US, KE, GB, NG..."
+                />
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Timezone</label>
+                <select
+                  value={timezone}
+                  onChange={(e) => setTimezone(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                >
+                  <option value="UTC">UTC</option>
+                  <option value="Africa/Nairobi">Africa/Nairobi (EAT)</option>
+                  <option value="Africa/Lagos">Africa/Lagos (WAT)</option>
+                  <option value="Africa/Johannesburg">Africa/Johannesburg (SAST)</option>
+                  <option value="Europe/London">Europe/London (GMT/BST)</option>
+                  <option value="Europe/Berlin">Europe/Berlin (CET)</option>
+                  <option value="America/New_York">America/New_York (EST/EDT)</option>
+                  <option value="America/Los_Angeles">America/Los_Angeles (PST/PDT)</option>
+                </select>
+              </div>
+              <div>
+                <label className="block text-xs font-medium text-slate-700 mb-1">Date Format</label>
+                <select
+                  value={dateFormat}
+                  onChange={(e) => setDateFormat(e.target.value)}
+                  className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                >
+                  <option value="YYYY-MM-DD">YYYY-MM-DD</option>
+                  <option value="DD/MM/YYYY">DD/MM/YYYY</option>
+                  <option value="MM/DD/YYYY">MM/DD/YYYY</option>
+                </select>
+              </div>
             </div>
+            <label className="inline-flex items-center gap-2 text-xs text-slate-700">
+              <input
+                type="checkbox"
+                checked={whiteLabelEnabled}
+                onChange={(e) => setWhiteLabelEnabled(e.target.checked)}
+                className="rounded border-slate-300"
+              />
+              <span>Enable white-label branding on client portals and receipts</span>
+            </label>
             <div className="flex justify-end">
               <button
                 type="submit"
                 disabled={savingBrand}
                 className="px-4 py-2 text-sm font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-60"
               >
-                {savingBrand ? 'Saving...' : 'Save Branding'}
+                {savingBrand ? 'Saving...' : 'Save Branding & Localization'}
               </button>
             </div>
           </form>
@@ -540,7 +667,23 @@ export function SettingsPage() {
         {/* User Profile & Security */}
         <div className="grid grid-cols-1 md:grid-cols-2 gap-6">
           <form onSubmit={handleSaveProfile} className="bg-white border border-slate-200 rounded-xl p-6 space-y-4">
-            <h2 className="text-base font-bold text-slate-900">Your Profile</h2>
+            <div className="flex items-center justify-between gap-2">
+              <h2 className="text-base font-bold text-slate-900">Your Profile</h2>
+              {profile?.emailVerified ? (
+                <span className="px-2 py-0.5 text-[11px] font-mono font-semibold text-emerald-700 bg-emerald-50 border border-emerald-200 rounded">
+                  Email Verified
+                </span>
+              ) : (
+                <button
+                  type="button"
+                  disabled={resendingVerification}
+                  onClick={handleResendVerification}
+                  className="px-2.5 py-1 text-[11px] font-semibold text-amber-800 bg-amber-50 border border-amber-200 rounded hover:bg-amber-100 disabled:opacity-60"
+                >
+                  {resendingVerification ? 'Sending...' : 'Verify Email'}
+                </button>
+              )}
+            </div>
             <div>
               <label className="block text-xs font-medium text-slate-700 mb-1">Full Name</label>
               <input
@@ -603,6 +746,46 @@ export function SettingsPage() {
             </button>
           </form>
         </div>
+
+        <TwoFactorSettingsCard />
+
+        {organization?.slug && (
+          <div className="bg-white border border-slate-200 rounded-xl p-6 flex flex-col sm:flex-row sm:items-center justify-between gap-4">
+            <div className="space-y-1">
+              <div className="flex items-center gap-2">
+                <Activity className="w-4 h-4 text-emerald-700" />
+                <h2 className="text-base font-bold text-slate-900">White-Label Public Status Page</h2>
+              </div>
+              <p className="text-xs text-slate-600">
+                Share a live, branded uptime and SSL health portal with your clients:{' '}
+                <code className="font-mono text-slate-900">/status/{organization.slug}</code>
+              </p>
+            </div>
+            <div className="flex items-center gap-2 shrink-0">
+              <button
+                type="button"
+                onClick={async () => {
+                  const fullUrl = `${window.location.origin}/status/${organization.slug}`;
+                  await navigator.clipboard.writeText(fullUrl).catch(() => {});
+                  setMessage(`Public status URL copied: ${fullUrl}`);
+                }}
+                className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-800 border border-slate-300 rounded-lg hover:bg-slate-50"
+              >
+                <Copy className="w-3.5 h-3.5" />
+                <span>Copy Link</span>
+              </button>
+              <Link
+                to={`/status/${organization.slug}`}
+                target="_blank"
+                rel="noopener noreferrer"
+                className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800"
+              >
+                <span>Open Status Page</span>
+                <ExternalLink className="w-3.5 h-3.5" />
+              </Link>
+            </div>
+          </div>
+        )}
       </div>
     </DashboardLayout>
   );

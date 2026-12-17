@@ -38,6 +38,21 @@ const PricingPage = lazyWithRetry(() =>
 const ContactPage = lazyWithRetry(() =>
   import('./pages/public/ContactPage.tsx').then((m) => ({ default: m.ContactPage }))
 );
+const TutorialPage = lazyWithRetry(() =>
+  import('./pages/public/TutorialPage.tsx').then((m) => ({ default: m.TutorialPage }))
+);
+const WorkspaceTutorialPage = lazyWithRetry(() =>
+  import('./pages/public/TutorialPage.tsx').then((m) => ({ default: m.WorkspaceTutorialPage }))
+);
+const TermsPage = lazyWithRetry(() =>
+  import('./pages/public/TermsPage.tsx').then((m) => ({ default: m.TermsPage }))
+);
+const PrivacyPage = lazyWithRetry(() =>
+  import('./pages/public/PrivacyPage.tsx').then((m) => ({ default: m.PrivacyPage }))
+);
+const StatusPage = lazyWithRetry(() =>
+  import('./pages/public/StatusPage.tsx').then((m) => ({ default: m.StatusPage }))
+);
 const LoginPage = lazyWithRetry(() =>
   import('./pages/auth/LoginPage.tsx').then((m) => ({ default: m.LoginPage }))
 );
@@ -62,6 +77,9 @@ const WebsitesPage = lazyWithRetry(() =>
 const StaffPage = lazyWithRetry(() =>
   import('./pages/admin/StaffPage.tsx').then((m) => ({ default: m.StaffPage }))
 );
+const SecurityPage = lazyWithRetry(() =>
+  import('./pages/admin/SecurityPage.tsx').then((m) => ({ default: m.SecurityPage }))
+);
 const ActivityLogsPage = lazyWithRetry(() =>
   import('./pages/admin/ActivityLogsPage.tsx').then((m) => ({ default: m.ActivityLogsPage }))
 );
@@ -82,6 +100,36 @@ const ChangeRequestsPage = lazyWithRetry(() =>
 );
 const BillingPage = lazyWithRetry(() =>
   import('./pages/billing/BillingPage.tsx').then((m) => ({ default: m.BillingPage }))
+);
+const PlatformAdminPage = lazyWithRetry(() =>
+  import('./pages/platform/PlatformAdminPage.tsx').then((m) => ({ default: m.PlatformAdminPage }))
+);
+const HostingPage = lazyWithRetry(() =>
+  import('./pages/operations/HostingPage.tsx').then((m) => ({ default: m.HostingPage }))
+);
+const ServersPage = lazyWithRetry(() =>
+  import('./pages/operations/ServersPage.tsx').then((m) => ({ default: m.ServersPage }))
+);
+const DomainsPage = lazyWithRetry(() =>
+  import('./pages/operations/DomainsPage.tsx').then((m) => ({ default: m.DomainsPage }))
+);
+const DeploymentsPage = lazyWithRetry(() =>
+  import('./pages/operations/DeploymentsPage.tsx').then((m) => ({ default: m.DeploymentsPage }))
+);
+const BackupsPage = lazyWithRetry(() =>
+  import('./pages/operations/BackupsPage.tsx').then((m) => ({ default: m.BackupsPage }))
+);
+const MonitoringPage = lazyWithRetry(() =>
+  import('./pages/operations/MonitoringPage.tsx').then((m) => ({ default: m.MonitoringPage }))
+);
+const DiagnosticsPage = lazyWithRetry(() =>
+  import('./pages/operations/DiagnosticsPage.tsx').then((m) => ({ default: m.DiagnosticsPage }))
+);
+const TicketsPage = lazyWithRetry(() =>
+  import('./pages/operations/TicketsPage.tsx').then((m) => ({ default: m.TicketsPage }))
+);
+const ReportsPage = lazyWithRetry(() =>
+  import('./pages/operations/ReportsPage.tsx').then((m) => ({ default: m.ReportsPage }))
 );
 
 function RouteLoadingFallback() {
@@ -137,9 +185,9 @@ function ProtectedRoute({
   requireRole,
 }: {
   children: React.ReactNode;
-  requireRole?: 'admin_or_staff' | 'admin' | 'client';
+  requireRole?: 'admin_or_staff' | 'admin' | 'client' | 'platform_admin';
 }) {
-  const { loading, authenticated, isAdminOrStaff, isAdmin, isClient } = useAuth();
+  const { loading, authenticated, isAdminOrStaff, isAdmin, isClient, isPlatformAdmin } = useAuth();
 
   if (loading) {
     return (
@@ -153,6 +201,9 @@ function ProtectedRoute({
     return <Navigate to="/login" replace />;
   }
 
+  if (requireRole === 'platform_admin' && !isPlatformAdmin) {
+    return <Navigate to={isAdminOrStaff ? '/dashboard' : '/portal'} replace />;
+  }
   if (requireRole === 'admin_or_staff' && !isAdminOrStaff) {
     return <Navigate to="/portal" replace />;
   }
@@ -178,7 +229,11 @@ export default function App() {
               <Route path="/about" element={<AboutPage />} />
               <Route path="/features" element={<FeaturesPage />} />
               <Route path="/pricing" element={<PricingPage />} />
+              <Route path="/tutorial" element={<TutorialPage />} />
               <Route path="/contact" element={<ContactPage />} />
+              <Route path="/terms" element={<TermsPage />} />
+              <Route path="/privacy" element={<PrivacyPage />} />
+              <Route path="/status/:slug" element={<StatusPage />} />
 
               {/* Authentication & Invitation Onboarding */}
               <Route path="/login" element={<LoginPage />} />
@@ -219,10 +274,74 @@ export default function App() {
                 }
               />
               <Route
+                path="/dashboard/domains"
+                element={
+                  <ProtectedRoute requireRole="admin_or_staff">
+                    <DomainsPage />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/dashboard/hosting"
+                element={
+                  <ProtectedRoute requireRole="admin_or_staff">
+                    <HostingPage />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/dashboard/servers"
+                element={
+                  <ProtectedRoute requireRole="admin_or_staff">
+                    <ServersPage />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/dashboard/deployments"
+                element={
+                  <ProtectedRoute requireRole="admin_or_staff">
+                    <DeploymentsPage />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/dashboard/backups"
+                element={
+                  <ProtectedRoute requireRole="admin_or_staff">
+                    <BackupsPage />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/dashboard/monitoring"
+                element={
+                  <ProtectedRoute requireRole="admin_or_staff">
+                    <MonitoringPage />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/dashboard/diagnostics"
+                element={
+                  <ProtectedRoute requireRole="admin_or_staff">
+                    <DiagnosticsPage />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
                 path="/dashboard/requests"
                 element={
                   <ProtectedRoute requireRole="admin_or_staff">
                     <ChangeRequestsPage />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/dashboard/tickets"
+                element={
+                  <ProtectedRoute requireRole="admin_or_staff">
+                    <TicketsPage />
                   </ProtectedRoute>
                 }
               />
@@ -235,10 +354,26 @@ export default function App() {
                 }
               />
               <Route
+                path="/dashboard/reports"
+                element={
+                  <ProtectedRoute requireRole="admin_or_staff">
+                    <ReportsPage />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
                 path="/dashboard/staff"
                 element={
                   <ProtectedRoute requireRole="admin">
                     <StaffPage />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/dashboard/security"
+                element={
+                  <ProtectedRoute requireRole="admin">
+                    <SecurityPage />
                   </ProtectedRoute>
                 }
               />
@@ -251,10 +386,28 @@ export default function App() {
                 }
               />
               <Route
+                path="/dashboard/tutorial"
+                element={
+                  <ProtectedRoute requireRole="admin_or_staff">
+                    <WorkspaceTutorialPage />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
                 path="/dashboard/settings"
                 element={
                   <ProtectedRoute requireRole="admin_or_staff">
                     <SettingsPage />
+                  </ProtectedRoute>
+                }
+              />
+
+              {/* Platform Super Admin Console */}
+              <Route
+                path="/platform"
+                element={
+                  <ProtectedRoute requireRole="platform_admin">
+                    <PlatformAdminPage />
                   </ProtectedRoute>
                 }
               />
@@ -287,6 +440,14 @@ export default function App() {
                 }
               />
               <Route
+                path="/portal/tickets"
+                element={
+                  <ProtectedRoute requireRole="client">
+                    <TicketsPage />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
                 path="/portal/billing"
                 element={
                   <ProtectedRoute requireRole="client">
@@ -299,6 +460,14 @@ export default function App() {
                 element={
                   <ProtectedRoute requireRole="client">
                     <ActivityLogsPage />
+                  </ProtectedRoute>
+                }
+              />
+              <Route
+                path="/portal/tutorial"
+                element={
+                  <ProtectedRoute requireRole="client">
+                    <WorkspaceTutorialPage />
                   </ProtectedRoute>
                 }
               />

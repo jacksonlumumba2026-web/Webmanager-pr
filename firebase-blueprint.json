@@ -1,0 +1,109 @@
+{
+  "entities": {
+    "AdminUser": {
+      "title": "AdminUser",
+      "description": "Server-managed administrator role registry document keyed by Firebase Auth UID.",
+      "type": "object",
+      "properties": {
+        "uid": {
+          "type": "string",
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "role": {
+          "type": "string",
+          "enum": ["admin"]
+        }
+      },
+      "required": ["uid", "role"]
+    },
+    "WebsiteDomainStatus": {
+      "title": "WebsiteDomainStatus",
+      "description": "Synchronized DNS CNAME propagation status and observed DNS records for a managed website domain.",
+      "type": "object",
+      "properties": {
+        "websiteId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "organizationId": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "ownerUid": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 128,
+          "pattern": "^[a-zA-Z0-9_\\-]+$"
+        },
+        "hostname": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 253,
+          "pattern": "^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\\.)+[a-z]{2,}$"
+        },
+        "targetHost": {
+          "type": "string",
+          "minLength": 3,
+          "maxLength": 253
+        },
+        "cnameRecords": {
+          "type": "array",
+          "description": "Observed public CNAME record targets (max 20 entries)."
+        },
+        "aRecords": {
+          "type": "array",
+          "description": "Observed public IPv4 A records (max 20 entries)."
+        },
+        "verified": {
+          "type": "boolean"
+        },
+        "propagationStatus": {
+          "type": "string",
+          "enum": ["propagated", "propagating", "not_configured"]
+        },
+        "message": {
+          "type": "string",
+          "minLength": 1,
+          "maxLength": 500
+        },
+        "createdAt": {
+          "type": "string",
+          "format": "date-time"
+        },
+        "updatedAt": {
+          "type": "string",
+          "format": "date-time"
+        }
+      },
+      "required": [
+        "websiteId",
+        "organizationId",
+        "ownerUid",
+        "hostname",
+        "targetHost",
+        "cnameRecords",
+        "aRecords",
+        "verified",
+        "propagationStatus",
+        "message",
+        "createdAt",
+        "updatedAt"
+      ]
+    }
+  },
+  "firestore": {
+    "/admins/{userId}": {
+      "schema": { "$ref": "#/entities/AdminUser" },
+      "description": "Read-only admin registry entries preventing client-side privilege escalation."
+    },
+    "/website_domain_statuses/{websiteId}": {
+      "schema": { "$ref": "#/entities/WebsiteDomainStatus" },
+      "description": "Per-website CNAME propagation status and observed DNS records synced after domain verification."
+    }
+  }
+}

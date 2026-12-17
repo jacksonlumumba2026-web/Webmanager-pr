@@ -148,9 +148,34 @@ export function inferMimeType(filename: string): string {
   return 'text/plain';
 }
 
+const BLOCKED_EXECUTABLE_EXTENSIONS = new Set([
+  '.exe',
+  '.dll',
+  '.bat',
+  '.cmd',
+  '.com',
+  '.msi',
+  '.vbs',
+  '.vbe',
+  '.ps1',
+  '.psm1',
+  '.scr',
+  '.hta',
+  '.pif',
+  '.cpl',
+  '.jar',
+  '.apk',
+  '.dmg',
+  '.iso',
+]);
+
 export function isAllowedWebFile(filename: string): boolean {
   const lower = filename.toLowerCase().trim();
   if (!lower || IGNORED_SYSTEM_FILENAMES.has(lower)) {
+    return false;
+  }
+  const ext = getFileExtension(lower);
+  if (ext && BLOCKED_EXECUTABLE_EXTENSIONS.has(ext)) {
     return false;
   }
   return true;

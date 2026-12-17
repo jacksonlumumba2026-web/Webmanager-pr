@@ -6,6 +6,7 @@ import {
   apiRequest,
   clearApiCache,
   isNetworkError,
+  setActiveWorkspaceId,
   setApiCacheScope,
   setApiTokenProvider,
 } from '../services/api.ts';
@@ -15,6 +16,7 @@ import type {
   OrganizationMembership,
   PublicBrand,
   UserProfile,
+  WorkspaceSummary,
 } from '../types/index.ts';
 
 interface AuthMeResponse {
@@ -22,6 +24,7 @@ interface AuthMeResponse {
   organization: Organization;
   membership: OrganizationMembership;
   clientRecord: ClientRecord | null;
+  workspaces?: WorkspaceSummary[];
 }
 
 interface AuthContextValue {
@@ -31,19 +34,36 @@ interface AuthContextValue {
   organization: Organization | null;
   membership: OrganizationMembership | null;
   clientRecord: ClientRecord | null;
+  workspaces: WorkspaceSummary[];
   brand: PublicBrand;
+  isPlatformAdmin: boolean;
   isAdminOrStaff: boolean;
   isAdmin: boolean;
   isClient: boolean;
   loginWithGoogle: () => Promise<void>;
-  loginWithPassword: (email: string, password: string) => Promise<void>;
+  loginWithPassword: (
+    email: string,
+    password: string
+  ) => Promise<{ requiresTwoFactor: boolean; challengeToken?: string }>;
+  verifyTwoFactorLogin: (challengeToken: string, code: string) => Promise<void>;
   registerAgency: (params: {
     fullName: string;
     email: string;
     password: string;
     organizationName: string;
+    country?: string;
+    currency?: string;
+    timezone?: string;
   }) => Promise<void>;
   acceptInvite: (params: { token: string; fullName: string; password: string }) => Promise<void>;
+  switchWorkspace: (organizationId: string) => Promise<void>;
+  createWorkspace: (params: {
+    name: string;
+    country?: string;
+    currency?: string;
+    timezone?: string;
+    supportEmail?: string;
+  }) => Promise<void>;
   logout: () => Promise<void>;
   refreshMe: () => Promise<void>;
   refreshBrand: () => Promise<void>;
@@ -58,27 +78,14 @@ const DEFAULT_BRAND: PublicBrand = {
   supportEmail: null,
 };
 
-const SESSION_TOKEN_KEY = 'wmp_session_token_v1';
+const LEGACY_SESSION_TOKEN_KEY = 'wmp_session_token_v1';
 const AUTH_ME_CACHE_KEY = 'wmp_auth_me_v1';
 const BRAND_CACHE_KEY = 'wmp_brand_v1';
 
-function readStoredToken(): string | null {
-  if (typeof window === 'undefined') return null;
-  try {
-    return window.localStorage.getItem(SESSION_TOKEN_KEY);
-  } catch {
-    return null;
-  }
-}
-
-function writeStoredToken(token: string | null) {
+function scrubLegacyStoredToken() {
   if (typeof window === 'undefined') return;
   try {
-    if (token) {
-      window.localStorage.setItem(SESSION_TOKEN_KEY, token);
-    } else {
-      window.localStorage.removeItem(SESSION_TOKEN_KEY);
-    }
+    window.localStorage.removeItem(LEGACY_SESSION_TOKEN_KEY);
   } catch {
     // Ignore storage errors
   }
@@ -126,12 +133,12 @@ function readCachedBrand(): PublicBrand {
 const AuthContext = createContext<AuthContextValue | null>(null);
 
 export function AuthProvider({ children }: { children: React.ReactNode }) {
-  const initialStoredToken = readStoredToken();
-  const initialCachedMe = initialStoredToken ? readCachedMe(initialStoredToken.slice(0, 24)) : null;
+  scrubLegacyStoredToken();
+  const initialCachedMe = readCachedMe('cookie');
 
   const [loading, setLoading] = useState(!initialCachedMe);
   const [firebaseUser, setFirebaseUser] = useState<User | null>(null);
-  const customTokenRef = useRef<string | null>(initialStoredToken);
+  const customTokenRef = useRef<string | null>(null);
 
   const [profile, setProfile] = useState<UserProfile | null>(initialCachedMe?.profile ?? null);
   const [organization, setOrganization] = useState<Organization | null>(
@@ -143,10 +150,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   const [clientRecord, setClientRecord] = useState<ClientRecord | null>(
     initialCachedMe?.clientRecord ?? null
   );
+  const [workspaces, setWorkspaces] = useState<WorkspaceSummary[]>(
+    initialCachedMe?.workspaces ?? []
+  );
   const [brand, setBrand] = useState<PublicBrand>(() => readCachedBrand());
 
   if (initialCachedMe?.profile?.id) {
     setApiCacheScope(initialCachedMe.profile.id);
+    if (initialCachedMe.organization?.id) {
+      setActiveWorkspaceId(initialCachedMe.organization.id);
+    }
   }
 
   const getAuthToken = useCallback(async (): Promise<string | null> => {
@@ -157,7 +170,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       try {
         return await auth.currentUser.getIdToken();
       } catch {
-        // Fallback when offline: Firebase SDK may fail refreshing expired ID token
         return null;
       }
     }
@@ -173,7 +185,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     setOrganization(me.organization);
     setMembership(me.membership);
     setClientRecord(me.clientRecord);
+    setWorkspaces(me.workspaces ?? []);
     setApiCacheScope(me.profile.id);
+    setActiveWorkspaceId(me.organization.id);
     writeCachedMe(hint, me);
     const nextBrand: PublicBrand = {
       name: me.organization.name,
@@ -192,14 +206,16 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   const clearAuthState = useCallback(() => {
     customTokenRef.current = null;
-    writeStoredToken(null);
+    scrubLegacyStoredToken();
     writeCachedMe('', null);
     setApiCacheScope(null);
+    setActiveWorkspaceId(null);
     clearApiCache();
     setProfile(null);
     setOrganization(null);
     setMembership(null);
     setClientRecord(null);
+    setWorkspaces([]);
   }, []);
 
   const refreshBrand = useCallback(async () => {
@@ -217,24 +233,21 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   }, []);
 
   const refreshMe = useCallback(async () => {
-    const customTok = customTokenRef.current;
     const fbUid = auth.currentUser?.uid;
-    const hint = customTok ? customTok.slice(0, 24) : fbUid ? `fb:${fbUid}` : '';
+    const hint = fbUid ? `fb:${fbUid}` : 'cookie';
     const token = await getAuthToken();
 
-    if (!token) {
-      // If offline with a Firebase user or stored session, keep cached profile if available
-      if (hint && typeof navigator !== 'undefined' && !navigator.onLine) {
-        const cached = readCachedMe(hint);
-        if (cached) {
-          applyMe(cached, hint);
-          return;
-        }
+    if (!token && typeof navigator !== 'undefined' && !navigator.onLine) {
+      const cached = readCachedMe(hint);
+      if (cached) {
+        applyMe(cached, hint);
+        return;
       }
       setProfile(null);
       setOrganization(null);
       setMembership(null);
       setClientRecord(null);
+      setWorkspaces([]);
       return;
     }
 
@@ -243,10 +256,13 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       applyMe(me, hint);
     } catch (err) {
       if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
-        clearAuthState();
+        const payload = err.payload as { workspaceSuspended?: boolean } | undefined;
+        if (!payload?.workspaceSuspended) {
+          clearAuthState();
+        }
         throw err;
       }
-      if (isNetworkError(err) && hint) {
+      if (isNetworkError(err)) {
         const cached = readCachedMe(hint);
         if (cached) {
           applyMe(cached, hint);
@@ -259,11 +275,28 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
 
   useEffect(() => {
     refreshBrand();
+    let settled = false;
+    const failsafeTimer = window.setTimeout(async () => {
+      if (settled) return;
+      try {
+        await refreshMe();
+      } catch (err) {
+        if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
+          clearAuthState();
+        }
+      } finally {
+        if (!settled) {
+          setLoading(false);
+        }
+      }
+    }, 3000);
+
     const unsubscribe = onAuthStateChanged(auth, async (user) => {
+      settled = true;
+      window.clearTimeout(failsafeTimer);
       setFirebaseUser(user);
       if (user) {
         customTokenRef.current = null;
-        writeStoredToken(null);
         const fbHint = `fb:${user.uid}`;
         const cached = readCachedMe(fbHint);
         if (cached) {
@@ -278,48 +311,73 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
             setProfile(null);
           }
         }
-      } else if (customTokenRef.current) {
-        const tokHint = customTokenRef.current.slice(0, 24);
-        const cached = readCachedMe(tokHint);
-        if (cached) {
-          applyMe(cached, tokHint);
+      } else {
+        const cachedCookieMe = readCachedMe('cookie');
+        if (cachedCookieMe) {
+          applyMe(cachedCookieMe, 'cookie');
           setLoading(false);
         }
         try {
           await refreshMe();
         } catch (err) {
-          if (!(isNetworkError(err) && cached)) {
+          if (err instanceof ApiError && (err.status === 401 || err.status === 403)) {
             clearAuthState();
+          } else if (!(isNetworkError(err) && cachedCookieMe)) {
+            setProfile(null);
+            setOrganization(null);
+            setMembership(null);
+            setClientRecord(null);
+            setWorkspaces([]);
           }
         }
-      } else {
-        setProfile(null);
-        setOrganization(null);
-        setMembership(null);
-        setClientRecord(null);
       }
       setLoading(false);
     });
-    return () => unsubscribe();
+    return () => {
+      settled = true;
+      window.clearTimeout(failsafeTimer);
+      unsubscribe();
+    };
   }, [applyMe, clearAuthState, refreshBrand, refreshMe]);
 
   const loginWithGoogle = async () => {
     customTokenRef.current = null;
-    writeStoredToken(null);
     await signInWithPopup(auth, googleAuthProvider);
     await refreshMe();
   };
 
-  const loginWithPassword = async (email: string, password: string) => {
+  const loginWithPassword = async (
+    email: string,
+    password: string
+  ): Promise<{ requiresTwoFactor: boolean; challengeToken?: string }> => {
     if (auth.currentUser) {
       await signOut(auth);
     }
-    const res = await apiRequest<{ token: string }>('/api/auth/login', {
+    const res = await apiRequest<{
+      token?: string;
+      requiresTwoFactor?: boolean;
+      challengeToken?: string;
+    }>('/api/auth/login', {
       method: 'POST',
       body: JSON.stringify({ email, password }),
     });
+    if (res.requiresTwoFactor && res.challengeToken) {
+      return { requiresTwoFactor: true, challengeToken: res.challengeToken };
+    }
+    if (!res.token) {
+      throw new Error('Authentication token missing from server response.');
+    }
     customTokenRef.current = res.token;
-    writeStoredToken(res.token);
+    await refreshMe();
+    return { requiresTwoFactor: false };
+  };
+
+  const verifyTwoFactorLogin = async (challengeToken: string, code: string) => {
+    const res = await apiRequest<{ token: string }>('/api/auth/2fa/verify-login', {
+      method: 'POST',
+      body: JSON.stringify({ challengeToken, code }),
+    });
+    customTokenRef.current = res.token;
     await refreshMe();
   };
 
@@ -328,6 +386,9 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
     email: string;
     password: string;
     organizationName: string;
+    country?: string;
+    currency?: string;
+    timezone?: string;
   }) => {
     if (auth.currentUser) {
       await signOut(auth);
@@ -337,7 +398,6 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       body: JSON.stringify(params),
     });
     customTokenRef.current = res.token;
-    writeStoredToken(res.token);
     await refreshMe();
   };
 
@@ -350,11 +410,37 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
       body: JSON.stringify(params),
     });
     customTokenRef.current = res.token;
-    writeStoredToken(res.token);
+    await refreshMe();
+  };
+
+  const switchWorkspace = async (organizationId: string) => {
+    await apiRequest('/api/workspaces/switch', {
+      method: 'POST',
+      body: JSON.stringify({ organizationId }),
+    });
+    setActiveWorkspaceId(organizationId);
+    clearApiCache();
+    await refreshMe();
+  };
+
+  const createWorkspace = async (params: {
+    name: string;
+    country?: string;
+    currency?: string;
+    timezone?: string;
+    supportEmail?: string;
+  }) => {
+    const res = await apiRequest<{ organization: Organization }>('/api/workspaces', {
+      method: 'POST',
+      body: JSON.stringify(params),
+    });
+    setActiveWorkspaceId(res.organization.id);
+    clearApiCache();
     await refreshMe();
   };
 
   const logout = async () => {
+    await apiRequest('/api/auth/logout', { method: 'POST' }).catch(() => {});
     clearAuthState();
     if (firebaseUser || auth.currentUser) {
       await signOut(auth);
@@ -362,8 +448,15 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
   };
 
   const role = membership?.role;
-  const isAdmin = role === 'super_admin' || role === 'agency_admin';
-  const isAdminOrStaff = isAdmin || role === 'staff';
+  const isPlatformAdmin = Boolean(profile?.isPlatformAdmin);
+  const isAdmin = role === 'owner' || role === 'super_admin' || role === 'agency_admin';
+  const isAdminOrStaff =
+    isAdmin ||
+    role === 'developer' ||
+    role === 'hosting_manager' ||
+    role === 'billing_manager' ||
+    role === 'support_staff' ||
+    role === 'staff';
   const isClient = role === 'client';
 
   return (
@@ -375,14 +468,19 @@ export function AuthProvider({ children }: { children: React.ReactNode }) {
         organization,
         membership,
         clientRecord,
+        workspaces,
         brand,
+        isPlatformAdmin,
         isAdminOrStaff,
         isAdmin,
         isClient,
         loginWithGoogle,
         loginWithPassword,
+        verifyTwoFactorLogin,
         registerAgency,
         acceptInvite,
+        switchWorkspace,
+        createWorkspace,
         logout,
         refreshMe,
         refreshBrand,
@@ -401,4 +499,3 @@ export function useAuth() {
   }
   return ctx;
 }
-

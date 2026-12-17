@@ -2,6 +2,7 @@ import { useEffect, useState } from 'react';
 import { Search } from 'lucide-react';
 import { DashboardLayout } from '../../components/layouts/DashboardLayout.tsx';
 import { useAuth } from '../../context/AuthContext.tsx';
+import { formatActivityLabel } from '../../lib/activityLabels.ts';
 import { apiRequest } from '../../services/api.ts';
 import type { ActivityLogRecord } from '../../types/index.ts';
 
@@ -109,12 +110,24 @@ export function ActivityLogsPage() {
                       {new Date(log.createdAt).toLocaleString()}
                     </td>
                     <td className="py-3 px-4 font-medium text-slate-900">{log.actorName || 'System'}</td>
-                    <td className="py-3 px-4 font-mono text-slate-800">{log.action}</td>
+                    <td className="py-3 px-4 text-slate-800">
+                      {isAdminOrStaff ? (
+                        <span className="font-mono">{log.action}</span>
+                      ) : (
+                        <span className="font-medium">
+                          {formatActivityLabel(log.action, log.detailsJson)}
+                        </span>
+                      )}
+                    </td>
                     <td className="py-3 px-4 text-slate-600 capitalize">{log.entityType.replace('_', ' ')}</td>
                     <td className="py-3 px-4 font-mono text-slate-600 max-w-md truncate">
-                      {Object.keys(log.detailsJson || {}).length > 0
-                        ? JSON.stringify(log.detailsJson)
-                        : '—'}
+                      {isAdminOrStaff
+                        ? Object.keys(log.detailsJson || {}).length > 0
+                          ? JSON.stringify(log.detailsJson)
+                          : '—'
+                        : log.websiteId
+                          ? 'Website update'
+                          : 'Account event'}
                     </td>
                   </tr>
                 ))}

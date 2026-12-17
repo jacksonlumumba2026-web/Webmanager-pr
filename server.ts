@@ -1,12 +1,12 @@
 import express from 'express';
 import compression from 'compression';
 import crypto from 'node:crypto';
-import dns from 'node:dns/promises';
+import http from 'node:http';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import dotenv from 'dotenv';
 import JSZip from 'jszip';
-import { and, desc, eq, inArray, like, or, sql } from 'drizzle-orm';
+import { and, desc, eq, gt, inArray, isNull, like, or, sql } from 'drizzle-orm';
 import { db } from './src/db/index.ts';
 import {
   activityLogs,
@@ -21,26 +21,54 @@ import {
   organizationMembers,
   organizations,
   profiles,
+  securityBlocks,
+  securityEvents,
   uptimeChecks,
   websiteFiles,
   websiteMembers,
   websiteRepositories,
+  websiteSecrets,
+  websiteSecurityScans,
   websites,
 } from './src/db/schema.ts';
 import {
+  decryptSecret,
+  encryptSecret,
   generateInviteToken,
+  hashLookupToken,
   hashPassword,
   signSessionToken,
   verifyPassword,
+  warnIfDefaultSecretsUsed,
 } from './src/lib/crypto.ts';
 import {
   hasStaffPermission,
   requireAuth,
   requireOrgRole,
+  SESSION_COOKIE_NAME,
   verifyWebsiteAccess,
   type AuthRequest,
 } from './src/middleware/auth.ts';
 import { logActivity } from './src/services/audit.ts';
+import {
+  authRateLimitMiddleware,
+  clearFailedAuthAttempts,
+  createOrExtendBlock,
+  getClientIp,
+  isDangerousExecutableFilename,
+  isValidGitBranch,
+  isValidGitHubIdentifier,
+  isValidUuid,
+  liftSecurityBlock,
+  publicRateLimitMiddleware,
+  recordFailedAuthAttempt,
+  recordSecurityEvent,
+  recordSsrfAttempt,
+  recordUnauthorizedAccess,
+  securityShieldMiddleware,
+  sensitiveActionRateLimitMiddleware,
+  signupRateLimitMiddleware,
+} from './src/services/security.ts';
 import {
   getStarterWebsiteFiles,
   inferMimeType,
@@ -52,6 +80,21 @@ import {
   normalizeWebsitePath,
 } from './src/services/fileValidation.ts';
 import {
+  buildAcceptedTargets,
+  normalizeDomainHostname,
+  verifyAndPersistGlobalWebsiteDomain,
+  verifyAndPersistWebsiteDomain,
+  type DomainDnsSnapshot,
+} from './src/services/domainVerification.ts';
+import {
+  isSensitiveSecretFilePath,
+  maskSecretValue,
+  parseEnvEntries,
+  redactSecretsInText,
+  scanTextForSecrets,
+  type SecretCategory,
+} from './src/services/secretProtection.ts';
+import {
   clearGitHubConnection,
   createGitHubOAuthState,
   encodeGitHubRepoPath,
@@ -60,6 +103,7 @@ import {
   GitHubApiError,
   githubApiFetch,
   isGitHubConfigured,
+  pushFilesAsSingleCommit,
   resolveGitHubTargetBranch,
   sanitizeReturnToPath,
   saveGitHubConnection,
@@ -77,6 +121,39 @@ import {
   runScheduledUptimeMonitor,
   runUptimeCheckForWebsite,
 } from './src/services/uptimeMonitor.ts';
+import {
+  reactivateClientAfterPaymentIfClear,
+  runBillingAutomationCycle,
+} from './src/services/billingAutomation.ts';
+import {
+  resolveChangeRequestAutomatically,
+  runScheduledAutoDiagnostics,
+} from './src/services/autoDiagnostics.ts';
+import { signMfaChallengeToken } from './src/lib/totp.ts';
+import { createNotification } from './src/services/notifications.ts';
+import { syncWebsiteChangesToSource } from './src/services/sourceSync.ts';
+import {
+  processIncomingGitHubWebhook,
+  sanitizeRepositoryRow,
+} from './src/services/githubWebhook.ts';
+import { runScheduledBackupsCycle } from './src/services/scheduledBackups.ts';
+import {
+  captureVerifiedSiteBaseline,
+  healHostedSiteBeforeServe,
+  runPrePublishGuardianCheck,
+  runScheduledSiteGuardianCycle,
+  scanSingleFileForMalware,
+  verifyPublishedSiteAndAutoRollback,
+} from './src/services/siteGuardian.ts';
+import { registerSaasRoutes } from './src/routes/saasRoutes.ts';
+import { registerOperationsRoutes } from './src/routes/operationsRoutes.ts';
+import { registerDatabaseConnectionRoutes } from './src/routes/databaseConnectionRoutes.ts';
+import {
+  checkWorkspaceQuota,
+  checkWorkspaceStorageQuota,
+  getWorkspaceSubscriptionSummary,
+  runSaasBootstrap,
+} from './src/services/saasBootstrap.ts';
 
 dotenv.config();
 
@@ -84,16 +161,68 @@ const __filename = fileURLToPath(import.meta.url);
 const __dirname = path.dirname(__filename);
 
 const app = express();
+app.disable('x-powered-by');
 app.set('trust proxy', 1);
 app.use(compression({ threshold: 1024 }));
+// Preserve raw payload bytes for Paystack and GitHub cryptographic webhook signature verification
+app.use('/api/webhooks/paystack', express.raw({ type: 'application/json', limit: '2mb' }));
+app.use('/api/webhooks/github', express.raw({ type: 'application/json', limit: '5mb' }));
 app.use(express.json({ limit: '5mb' }));
 
+function isHttpsRequest(req: express.Request): boolean {
+  if (req.secure) return true;
+  const proto = req.headers['x-forwarded-proto'];
+  if (typeof proto === 'string' && proto.split(',')[0].trim().toLowerCase() === 'https') {
+    return true;
+  }
+  return false;
+}
+
+function setSessionCookie(req: express.Request, res: express.Response, token: string): void {
+  const maxAgeSec = 60 * 60 * 12;
+  const secure = isHttpsRequest(req);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=${encodeURIComponent(token)}`,
+    'Path=/',
+    `Max-Age=${maxAgeSec}`,
+    'HttpOnly',
+    secure ? 'SameSite=None' : 'SameSite=Lax',
+  ];
+  if (secure) {
+    parts.push('Secure', 'Partitioned');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearSessionCookie(req: express.Request, res: express.Response): void {
+  const secure = isHttpsRequest(req);
+  const parts = [
+    `${SESSION_COOKIE_NAME}=`,
+    'Path=/',
+    'Max-Age=0',
+    'HttpOnly',
+    secure ? 'SameSite=None' : 'SameSite=Lax',
+  ];
+  if (secure) {
+    parts.push('Secure', 'Partitioned');
+  }
+  res.setHeader('Set-Cookie', parts.join('; '));
+}
+
 // Global security headers
-app.use((_req, res, next) => {
+app.use((req, res, next) => {
   res.setHeader('X-Content-Type-Options', 'nosniff');
   res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+  res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=()');
+  res.setHeader('Cross-Origin-Opener-Policy', 'same-origin-allow-popups');
+  if (isHttpsRequest(req)) {
+    res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+  }
   next();
 });
+
+// Global suspicious activity shield & active block enforcement
+app.use(securityShieldMiddleware);
 
 // Health endpoint
 app.get('/api/health', (_req, res) => {
@@ -135,7 +264,19 @@ function normalizeHttpUrl(raw: unknown): string | null {
     const candidate = /^https?:\/\//i.test(cleaned) ? cleaned : `https://${cleaned}`;
     const parsed = new URL(candidate);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') return null;
-    if (!parsed.hostname || (!parsed.hostname.includes('.') && parsed.hostname !== 'localhost')) return null;
+    if (parsed.username || parsed.password) return null;
+    const host = parsed.hostname.toLowerCase();
+    if (!host || !host.includes('.')) return null;
+    if (
+      host === 'localhost' ||
+      host.endsWith('.localhost') ||
+      host.endsWith('.local') ||
+      host.endsWith('.internal') ||
+      host === 'metadata.google.internal' ||
+      /^127\.|^10\.|^192\.168\.|^169\.254\.|^0\./.test(host)
+    ) {
+      return null;
+    }
     return parsed.toString();
   } catch {
     return null;
@@ -145,6 +286,47 @@ function normalizeHttpUrl(raw: unknown): string | null {
 function getBaseUrl(req: express.Request): string {
   const rawBase = process.env.APP_URL?.trim() || `${req.protocol}://${req.get('host')}`;
   return rawBase.replace(/\/+$/, '');
+}
+
+function getTargetHostFromRequest(req: express.Request): string {
+  try {
+    return new URL(getBaseUrl(req)).hostname;
+  } catch {
+    return (req.get('host') || 'localhost').split(':')[0];
+  }
+}
+
+function buildWebsiteDomainStatus(
+  website: { domain: string | null },
+  cfg: typeof deploymentConfigs.$inferSelect | undefined,
+  defaultTargetHost: string
+): DomainDnsSnapshot | null {
+  const hostname = normalizeDomainHostname(cfg?.customDomain || website.domain);
+  if (!hostname) return null;
+  if (cfg?.domainDnsRecordsJson && cfg.domainDnsRecordsJson.hostname === hostname) {
+    return cfg.domainDnsRecordsJson;
+  }
+  const acceptedTargets = buildAcceptedTargets(defaultTargetHost);
+  const preferredTarget = acceptedTargets.find((t) => t.startsWith('ais-pre-')) || defaultTargetHost;
+  const verified = Boolean(cfg?.domainVerified);
+  const resultMsg = cfg?.domainVerificationResult || '';
+  const propagationStatus = verified
+    ? 'propagated'
+    : resultMsg.includes('DNS found')
+      ? 'propagating'
+      : 'not_configured';
+  return {
+    hostname,
+    targetHost: preferredTarget,
+    acceptedTargets,
+    cnameRecords: [],
+    aRecords: [],
+    verified,
+    propagationStatus,
+    message:
+      resultMsg || `Pending CNAME verification. Point ${hostname} to ${preferredTarget}.`,
+    checkedAt: cfg?.domainCheckedAt ? cfg.domainCheckedAt.toISOString() : '',
+  };
 }
 
 let cachedSharedHealthCheck: { url: string; live: boolean; checkedAt: number } | null = null;
@@ -218,7 +400,7 @@ app.get('/api/public/brand', async (_req, res) => {
   }
 });
 
-app.post('/api/public/contact', async (req, res) => {
+app.post('/api/public/contact', publicRateLimitMiddleware, async (req, res) => {
   try {
     const { fullName, email, company, subject, message } = req.body ?? {};
     if (
@@ -254,10 +436,12 @@ app.post('/api/public/contact', async (req, res) => {
   }
 });
 
-app.get('/api/invitations/:token', async (req, res) => {
+app.get('/api/invitations/:token', publicRateLimitMiddleware, async (req, res) => {
   try {
     const token = String(req.params.token || '').trim();
-    if (!token) return res.status(404).json({ error: 'Invitation not found' });
+    if (!token || !/^[A-Za-z0-9_-]{12,128}$/.test(token)) {
+      return res.status(404).json({ error: 'Invitation not found' });
+    }
 
     const rows = await db.select().from(invitations).where(eq(invitations.token, token));
     if (rows.length === 0) {
@@ -289,7 +473,7 @@ app.get('/api/invitations/:token', async (req, res) => {
 // AUTHENTICATION & PROFILE ROUTES
 // ============================================================================
 
-app.post('/api/auth/login', async (req, res) => {
+app.post('/api/auth/login', authRateLimitMiddleware, async (req, res) => {
   try {
     const { email, password } = req.body ?? {};
     if (typeof email !== 'string' || typeof password !== 'string' || !email.trim() || !password) {
@@ -298,21 +482,63 @@ app.post('/api/auth/login', async (req, res) => {
     const normalizedEmail = email.trim().toLowerCase();
     const rows = await db.select().from(profiles).where(eq(profiles.email, normalizedEmail));
     const profile = rows[0];
+
     if (!profile || !profile.passwordHash) {
-      return res.status(401).json({ error: 'Invalid email or password. If you use Google Sign-In, continue with Google.' });
+      await recordFailedAuthAttempt({
+        req,
+        email: normalizedEmail,
+        profile: profile ?? null,
+        reason: 'Login attempt with unknown email or Google-only account.',
+      });
+      return res.status(401).json({
+        error: 'Invalid email or password. If you use Google Sign-In, continue with Google.',
+      });
     }
     if (profile.status === 'suspended') {
+      await recordSecurityEvent({
+        actorProfileId: profile.id,
+        ipAddress: getClientIp(req),
+        userAgent: req.headers['user-agent'] || null,
+        method: req.method,
+        path: req.path,
+        feature: 'auth',
+        eventType: 'auth.suspended_attempt',
+        severity: 'medium',
+        actionTaken: 'blocked',
+        reason: `Suspended account (${normalizedEmail}) attempted sign-in.`,
+      });
       return res.status(403).json({ error: 'Account access is suspended.' });
     }
+    if (profile.lockedUntil && new Date(profile.lockedUntil).getTime() > Date.now()) {
+      return res.status(423).json({
+        error: 'Account temporarily locked after repeated failed sign-in attempts. Wait 15 minutes or ask an administrator to unlock it.',
+        securityBlocked: true,
+      });
+    }
+
     const valid = verifyPassword(password, profile.passwordHash);
     if (!valid) {
+      const { locked } = await recordFailedAuthAttempt({
+        req,
+        email: normalizedEmail,
+        profile,
+        reason: 'Invalid password submitted on sign-in.',
+      });
+      if (locked) {
+        return res.status(423).json({
+          error: 'Too many failed password attempts. This account is temporarily locked for 15 minutes.',
+          securityBlocked: true,
+        });
+      }
       return res.status(401).json({ error: 'Invalid email or password.' });
     }
 
-    await db
-      .update(profiles)
-      .set({ lastLoginAt: new Date(), updatedAt: new Date() })
-      .where(eq(profiles.id, profile.id));
+    await clearFailedAuthAttempts(profile.id);
+
+    if (profile.totpEnabled && profile.totpSecretEncrypted) {
+      const challengeToken = signMfaChallengeToken(profile.id, profile.email);
+      return res.json({ requiresTwoFactor: true, challengeToken });
+    }
 
     const memberships = await db
       .select()
@@ -326,11 +552,12 @@ app.post('/api/auth/login', async (req, res) => {
         entityType: 'profile',
         entityId: profile.id,
         details: { method: 'password' },
-        ipAddress: req.ip ?? null,
+        ipAddress: getClientIp(req),
       });
     }
 
     const token = signSessionToken(profile.id, profile.email);
+    setSessionCookie(req, res, token);
     return res.json({ token });
   } catch (error) {
     console.error('Password login failed:', error);
@@ -338,9 +565,9 @@ app.post('/api/auth/login', async (req, res) => {
   }
 });
 
-app.post('/api/auth/register-agency', async (req, res) => {
+app.post('/api/auth/register-agency', signupRateLimitMiddleware, async (req, res) => {
   try {
-    const { fullName, email, password, organizationName } = req.body ?? {};
+    const { fullName, email, password, organizationName, country, currency, timezone } = req.body ?? {};
     if (
       typeof fullName !== 'string' ||
       !fullName.trim() ||
@@ -348,11 +575,12 @@ app.post('/api/auth/register-agency', async (req, res) => {
       !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()) ||
       typeof password !== 'string' ||
       password.length < 8 ||
+      password.length > 128 ||
       typeof organizationName !== 'string' ||
       !organizationName.trim()
     ) {
       return res.status(400).json({
-        error: 'Provide full name, valid email, organization name, and a password of at least 8 characters.',
+        error: 'Provide full name, valid email, organization name, and a password between 8 and 128 characters.',
       });
     }
 
@@ -363,6 +591,9 @@ app.post('/api/auth/register-agency', async (req, res) => {
     }
 
     const passwordHash = hashPassword(password);
+    const verificationToken = crypto.randomBytes(24).toString('hex');
+    const verificationTokenHash = hashLookupToken(verificationToken);
+    const verificationExpiresAt = new Date(Date.now() + 24 * 60 * 60 * 1000);
     const [profile] = await db
       .insert(profiles)
       .values({
@@ -370,6 +601,9 @@ app.post('/api/auth/register-agency', async (req, res) => {
         fullName: fullName.trim().slice(0, 120),
         role: 'super_admin',
         passwordHash,
+        emailVerified: false,
+        emailVerificationToken: verificationTokenHash,
+        emailVerificationExpiresAt: verificationExpiresAt,
         status: 'active',
         lastLoginAt: new Date(),
       })
@@ -383,19 +617,37 @@ app.post('/api/auth/register-agency', async (req, res) => {
       .slice(0, 32) || 'agency';
     const slug = `${slugBase}-${profile.id.slice(0, 6)}`;
 
+    const safeCountry =
+      typeof country === 'string' && country.trim() ? country.trim().toUpperCase().slice(0, 4) : 'KE';
+    const safeCurrency =
+      typeof currency === 'string' && /^[A-Z]{3}$/i.test(currency.trim())
+        ? currency.trim().toUpperCase()
+        : 'KES';
+    const safeTimezone =
+      typeof timezone === 'string' && timezone.trim() ? timezone.trim().slice(0, 64) : 'Africa/Nairobi';
+
     const [org] = await db
       .insert(organizations)
       .values({
         name: organizationName.trim().slice(0, 120),
         slug,
         supportEmail: normalizedEmail,
+        country: safeCountry,
+        currency: safeCurrency,
+        timezone: safeTimezone,
+        ownerProfileId: profile.id,
       })
       .returning();
+
+    await db
+      .update(profiles)
+      .set({ activeOrganizationId: org.id })
+      .where(eq(profiles.id, profile.id));
 
     await db.insert(organizationMembers).values({
       organizationId: org.id,
       profileId: profile.id,
-      role: 'super_admin',
+      role: 'owner',
       permissionsJson: {
         manageClients: true,
         manageWebsites: true,
@@ -406,6 +658,8 @@ app.post('/api/auth/register-agency', async (req, res) => {
       status: 'active',
     });
 
+    await getWorkspaceSubscriptionSummary(org.id);
+
     await logActivity({
       organizationId: org.id,
       actorProfileId: profile.id,
@@ -413,25 +667,38 @@ app.post('/api/auth/register-agency', async (req, res) => {
       entityType: 'organization',
       entityId: org.id,
       details: { organizationName: org.name },
-      ipAddress: req.ip ?? null,
+      ipAddress: getClientIp(req),
     });
 
+    const appBaseUrl = (process.env.APP_URL?.trim() || `${req.protocol}://${req.get('host')}`).replace(
+      /\/+$/,
+      ''
+    );
+    const verifyUrl = `${appBaseUrl}/login?verify_token=${encodeURIComponent(verificationToken)}`;
+    const emailRes = await sendTransactionalEmail({
+      to: profile.email,
+      subject: 'Verify your WebManager Pro email address',
+      text: `Hello ${profile.fullName},\n\nWelcome to WebManager Pro! Please verify your email address within 24 hours:\n${verifyUrl}`,
+      html: `<div style="font-family:system-ui,sans-serif;max-width:520px;margin:0 auto;padding:24px;color:#0f172a"><h2>Welcome to WebManager Pro</h2><p>Hello ${escapeHtml(profile.fullName)},</p><p>Your agency workspace <strong>${escapeHtml(org.name)}</strong> is ready. Click below within 24 hours to verify your email address:</p><p style="margin:20px 0"><a href="${escapeHtml(verifyUrl)}" style="background:#1d4ed8;color:#fff;padding:10px 18px;border-radius:8px;text-decoration:none;font-weight:600">Verify Email Address</a></p></div>`,
+    }).catch(() => ({ sent: false }));
+
     const token = signSessionToken(profile.id, profile.email);
-    return res.status(201).json({ token });
+    setSessionCookie(req, res, token);
+    return res.status(201).json({ token, verificationEmailSent: Boolean(emailRes.sent) });
   } catch (error) {
     console.error('Agency registration failed:', error);
     return res.status(500).json({ error: 'Failed to create agency workspace' });
   }
 });
 
-app.post('/api/auth/accept-invite', async (req, res) => {
+app.post('/api/auth/accept-invite', authRateLimitMiddleware, async (req, res) => {
   try {
     const { token: inviteToken, fullName, password } = req.body ?? {};
     if (typeof inviteToken !== 'string' || !inviteToken.trim()) {
       return res.status(400).json({ error: 'Invitation token is required.' });
     }
-    if (typeof password !== 'string' || password.length < 8) {
-      return res.status(400).json({ error: 'Password must be at least 8 characters.' });
+    if (typeof password !== 'string' || password.length < 8 || password.length > 128) {
+      return res.status(400).json({ error: 'Password must be between 8 and 128 characters.' });
     }
 
     const inviteRows = await db
@@ -449,7 +716,7 @@ app.post('/api/auth/accept-invite', async (req, res) => {
     const passwordHash = hashPassword(password);
     const normalizedEmail = invite.email.toLowerCase();
     const resolvedName =
-      typeof fullName === 'string' && fullName.trim() ? fullName.trim() : invite.fullName;
+      typeof fullName === 'string' && fullName.trim() ? fullName.trim().slice(0, 120) : invite.fullName;
 
     const [profile] = await db
       .insert(profiles)
@@ -468,6 +735,8 @@ app.post('/api/auth/accept-invite', async (req, res) => {
           role: invite.role,
           passwordHash,
           status: 'active',
+          failedLoginAttempts: 0,
+          lockedUntil: null,
           lastLoginAt: new Date(),
           updatedAt: new Date(),
         },
@@ -527,10 +796,11 @@ app.post('/api/auth/accept-invite', async (req, res) => {
       entityType: 'invitation',
       entityId: invite.id,
       details: { email: normalizedEmail, role: invite.role },
-      ipAddress: req.ip ?? null,
+      ipAddress: getClientIp(req),
     });
 
     const sessionToken = signSessionToken(profile.id, profile.email);
+    setSessionCookie(req, res, sessionToken);
     return res.json({ token: sessionToken });
   } catch (error) {
     console.error('Accept invitation failed:', error);
@@ -538,19 +808,13 @@ app.post('/api/auth/accept-invite', async (req, res) => {
   }
 });
 
-app.post('/api/auth/request-reset', async (req, res) => {
-  const { email } = req.body ?? {};
-  if (typeof email !== 'string' || !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim())) {
-    return res.status(400).json({ error: 'Please enter a valid email address.' });
-  }
-  return res.json({
-    message:
-      'If an account exists for that email, password reset instructions have been queued. Google Sign-In users manage credentials through their Google account.',
-  });
+app.post('/api/auth/logout', (req, res) => {
+  clearSessionCookie(req, res);
+  return res.json({ ok: true });
 });
 
 app.get('/api/auth/me', requireAuth, async (req: AuthRequest, res) => {
-  const { profile, organization, membership, clientRecord } = req.auth!;
+  const { profile, organization, membership, clientRecord, workspaces } = req.auth!;
   return res.json({
     profile: {
       id: profile.id,
@@ -559,6 +823,10 @@ app.get('/api/auth/me', requireAuth, async (req: AuthRequest, res) => {
       avatarUrl: profile.avatarUrl,
       phone: profile.phone,
       role: membership.role,
+      isPlatformAdmin: Boolean(profile.isPlatformAdmin),
+      emailVerified: Boolean(profile.emailVerified),
+      totpEnabled: Boolean(profile.totpEnabled),
+      activeOrganizationId: organization.id,
       status: profile.status,
       hasPassword: Boolean(profile.passwordHash),
       lastLoginAt: profile.lastLoginAt,
@@ -572,6 +840,7 @@ app.get('/api/auth/me', requireAuth, async (req: AuthRequest, res) => {
       status: membership.status,
     },
     clientRecord,
+    workspaces,
   });
 });
 
@@ -612,26 +881,42 @@ app.patch('/api/auth/profile', requireAuth, async (req: AuthRequest, res) => {
   }
 });
 
-app.post('/api/auth/change-password', requireAuth, async (req: AuthRequest, res) => {
+app.post('/api/auth/change-password', authRateLimitMiddleware, requireAuth, async (req: AuthRequest, res) => {
   try {
     const { currentPassword, newPassword } = req.body ?? {};
     const { profile, organization } = req.auth!;
 
-    if (typeof newPassword !== 'string' || newPassword.length < 8) {
-      return res.status(400).json({ error: 'New password must be at least 8 characters.' });
+    if (typeof newPassword !== 'string' || newPassword.length < 8 || newPassword.length > 128) {
+      return res.status(400).json({ error: 'New password must be between 8 and 128 characters.' });
     }
 
     if (profile.passwordHash) {
       if (typeof currentPassword !== 'string' || !verifyPassword(currentPassword, profile.passwordHash)) {
+        await recordFailedAuthAttempt({
+          req,
+          email: profile.email,
+          profile,
+          reason: 'Incorrect current password submitted while changing password.',
+        });
         return res.status(400).json({ error: 'Current password is incorrect.' });
       }
     }
 
     const passwordHash = hashPassword(newPassword);
+    const now = new Date();
     await db
       .update(profiles)
-      .set({ passwordHash, updatedAt: new Date() })
+      .set({
+        passwordHash,
+        tokenValidAfter: new Date(now.getTime() - 1000),
+        failedLoginAttempts: 0,
+        lockedUntil: null,
+        updatedAt: now,
+      })
       .where(eq(profiles.id, profile.id));
+
+    const freshToken = signSessionToken(profile.id, profile.email);
+    setSessionCookie(req, res, freshToken);
 
     await logActivity({
       organizationId: organization.id,
@@ -641,7 +926,7 @@ app.post('/api/auth/change-password', requireAuth, async (req: AuthRequest, res)
       entityId: profile.id,
     });
 
-    return res.json({ ok: true });
+    return res.json({ ok: true, token: freshToken });
   } catch (error) {
     console.error('Error changing password:', error);
     return res.status(500).json({ error: 'Failed to update password' });
@@ -658,8 +943,20 @@ app.patch(
   requireOrgRole(['super_admin', 'agency_admin']),
   async (req: AuthRequest, res) => {
     try {
-      const { name, brandLogoUrl, primaryColor, accentColor, supportEmail, customDomain } =
-        req.body ?? {};
+      const {
+        name,
+        brandLogoUrl,
+        primaryColor,
+        accentColor,
+        supportEmail,
+        customDomain,
+        country,
+        currency,
+        timezone,
+        language,
+        dateFormat,
+        whiteLabelEnabled,
+      } = req.body ?? {};
       const { organization, profile } = req.auth!;
 
       const [updated] = await db
@@ -667,8 +964,8 @@ app.patch(
         .set({
           name: typeof name === 'string' && name.trim() ? name.trim().slice(0, 120) : organization.name,
           brandLogoUrl:
-            typeof brandLogoUrl === 'string' && /^https?:\/\//i.test(brandLogoUrl.trim())
-              ? brandLogoUrl.trim()
+            typeof brandLogoUrl === 'string' && normalizeHttpUrl(brandLogoUrl)
+              ? normalizeHttpUrl(brandLogoUrl)
               : brandLogoUrl === ''
               ? null
               : organization.brandLogoUrl,
@@ -684,6 +981,30 @@ app.patch(
             typeof supportEmail === 'string' ? supportEmail.trim().slice(0, 180) || null : organization.supportEmail,
           customDomain:
             typeof customDomain === 'string' ? customDomain.trim().slice(0, 180) || null : organization.customDomain,
+          country:
+            typeof country === 'string' && country.trim()
+              ? country.trim().toUpperCase().slice(0, 4)
+              : organization.country,
+          currency:
+            typeof currency === 'string' && /^[A-Z]{3}$/i.test(currency.trim())
+              ? currency.trim().toUpperCase()
+              : organization.currency,
+          timezone:
+            typeof timezone === 'string' && timezone.trim()
+              ? timezone.trim().slice(0, 64)
+              : organization.timezone,
+          language:
+            typeof language === 'string' && language.trim()
+              ? language.trim().toLowerCase().slice(0, 12)
+              : organization.language,
+          dateFormat:
+            typeof dateFormat === 'string' && dateFormat.trim()
+              ? dateFormat.trim().slice(0, 24)
+              : organization.dateFormat,
+          whiteLabelEnabled:
+            typeof whiteLabelEnabled === 'boolean'
+              ? whiteLabelEnabled
+              : organization.whiteLabelEnabled,
           updatedAt: new Date(),
         })
         .where(eq(organizations.id, organization.id))
@@ -695,7 +1016,7 @@ app.patch(
         action: 'organization.updated',
         entityType: 'organization',
         entityId: organization.id,
-        details: { name: updated.name },
+        details: { name: updated.name, currency: updated.currency, country: updated.country },
       });
 
       return res.json(updated);
@@ -718,7 +1039,7 @@ app.get(
     try {
       const orgId = req.auth!.organization.id;
 
-      const [orgClients, orgWebsites, orgActivities, orgRequests] = await Promise.all([
+      const [orgClients, orgWebsites, orgActivities, orgRequests, orgInvoices] = await Promise.all([
         db.select().from(clients).where(eq(clients.organizationId, orgId)).orderBy(desc(clients.createdAt)),
         db.select().from(websites).where(eq(websites.organizationId, orgId)).orderBy(desc(websites.updatedAt)),
         db
@@ -734,23 +1055,31 @@ app.get(
           .where(eq(websites.organizationId, orgId))
           .orderBy(desc(changeRequests.createdAt))
           .limit(10),
+        db.select().from(invoices).where(eq(invoices.organizationId, orgId)),
       ]);
 
       const websiteIds = orgWebsites.map((w) => w.id);
       const recentDeployments =
         websiteIds.length > 0
           ? await db
-              .select()
+              .select({
+                id: deployments.id,
+                websiteId: deployments.websiteId,
+                triggeredByProfileId: deployments.triggeredByProfileId,
+                provider: deployments.provider,
+                status: deployments.status,
+                commitSha: deployments.commitSha,
+                liveUrl: deployments.liveUrl,
+                logOutput: deployments.logOutput,
+                errorMessage: deployments.errorMessage,
+                createdAt: deployments.createdAt,
+                completedAt: deployments.completedAt,
+              })
               .from(deployments)
               .where(inArray(deployments.websiteId, websiteIds))
               .orderBy(desc(deployments.createdAt))
               .limit(12)
           : [];
-
-      const orgInvoices = await db
-        .select()
-        .from(invoices)
-        .where(eq(invoices.organizationId, orgId));
 
       const activeWebsites = orgWebsites.filter((w) => w.status === 'active').length;
       const pendingWebsites = orgWebsites.filter((w) => w.status === 'pending').length;
@@ -932,6 +1261,8 @@ app.post(
         businessName,
         email,
         phone,
+        address,
+        country,
         notes,
         sendInvite,
         retainerPlan,
@@ -955,6 +1286,14 @@ app.post(
       }
 
       const orgId = req.auth!.organization.id;
+      const quota = await checkWorkspaceQuota(orgId, 'clients');
+      if (!quota.allowed) {
+        return res.status(402).json({
+          error: `Your ${quota.planName} plan allows up to ${quota.limit} clients. Upgrade your plan in Billing to add more clients.`,
+          upgradeRequired: true,
+          ...quota,
+        });
+      }
       const normalizedEmail = email.trim().toLowerCase();
 
       const [created] = await db
@@ -965,6 +1304,11 @@ app.post(
           businessName: businessName.trim().slice(0, 160),
           email: normalizedEmail,
           phone: typeof phone === 'string' ? phone.trim().slice(0, 40) : null,
+          address: typeof address === 'string' ? address.trim().slice(0, 240) || null : null,
+          country:
+            typeof country === 'string' && country.trim()
+              ? country.trim().toUpperCase().slice(0, 4)
+              : req.auth!.organization.country || 'US',
           notes: typeof notes === 'string' ? notes.trim().slice(0, 2000) : null,
           retainerPlan:
             typeof retainerPlan === 'string' && retainerPlan.trim()
@@ -979,7 +1323,7 @@ app.post(
               ? Math.max(0, Math.round(monthlyFeeCents))
               : 0,
           currency:
-            typeof currency === 'string' && /^[A-Z]{3}$/.test(currency.trim()) ? currency.trim() : 'USD',
+            typeof currency === 'string' && /^[A-Z]{3}$/.test(currency.trim()) ? currency.trim() : 'KES',
           renewalDate:
             typeof renewalDate === 'string' && renewalDate.trim() && !Number.isNaN(Date.parse(renewalDate))
               ? new Date(renewalDate)
@@ -1014,6 +1358,19 @@ app.post(
           branch: 'main',
           customDomain: site.domain,
         });
+
+        if (site.domain) {
+          await verifyAndPersistWebsiteDomain({
+            websiteId: site.id,
+            domain: site.domain,
+            provider: site.hostingProvider,
+            branch: 'main',
+            targetHost: getTargetHostFromRequest(req),
+          }).catch((err) => {
+            console.error('Auto DNS verification error (client create):', err);
+            return null;
+          });
+        }
 
         const starter = getStarterWebsiteFiles(site.name, site.domain);
         await db.insert(websiteFiles).values(
@@ -1103,6 +1460,7 @@ app.post(
 
 app.post(
   '/api/clients/bulk-import',
+  sensitiveActionRateLimitMiddleware,
   requireAuth,
   requireOrgRole(['super_admin', 'agency_admin', 'staff']),
   async (req: AuthRequest, res) => {
@@ -1223,6 +1581,19 @@ app.post(
             branch: 'main',
             customDomain: site.domain,
           });
+
+          if (site.domain) {
+            await verifyAndPersistWebsiteDomain({
+              websiteId: site.id,
+              domain: site.domain,
+              provider: site.hostingProvider,
+              branch: 'main',
+              targetHost: getTargetHostFromRequest(req),
+            }).catch((err) => {
+              console.error('Auto DNS verification error (bulk import):', err);
+              return null;
+            });
+          }
         }
 
         let inviteUrl: string | null = null;
@@ -1306,6 +1677,7 @@ app.get(
   async (req: AuthRequest, res) => {
     try {
       const clientId = String(req.params.id);
+      if (!isValidUuid(clientId)) return res.status(400).json({ error: 'Invalid client ID.' });
       const orgId = req.auth!.organization.id;
       const rows = await db
         .select()
@@ -1351,6 +1723,7 @@ app.patch(
         return res.status(403).json({ error: 'Insufficient permissions to edit clients.' });
       }
       const clientId = String(req.params.id);
+      if (!isValidUuid(clientId)) return res.status(400).json({ error: 'Invalid client ID.' });
       const orgId = req.auth!.organization.id;
       const existingRows = await db
         .select()
@@ -1364,6 +1737,8 @@ app.patch(
         businessName,
         email,
         phone,
+        address,
+        country,
         status,
         notes,
         retainerPlan,
@@ -1373,7 +1748,7 @@ app.patch(
         currency,
         renewalDate,
       } = req.body ?? {};
-      const validStatuses = ['active', 'suspended', 'pending'];
+      const validStatuses = ['active', 'suspended', 'pending', 'archived'];
 
       const [updated] = await db
         .update(clients)
@@ -1386,6 +1761,11 @@ app.patch(
               ? email.trim().toLowerCase()
               : existing.email,
           phone: typeof phone === 'string' ? phone.trim() || null : existing.phone,
+          address: typeof address === 'string' ? address.trim().slice(0, 240) || null : existing.address,
+          country:
+            typeof country === 'string' && country.trim()
+              ? country.trim().toUpperCase().slice(0, 4)
+              : existing.country,
           status: typeof status === 'string' && validStatuses.includes(status) ? status : existing.status,
           notes: typeof notes === 'string' ? notes.trim() : existing.notes,
           retainerPlan:
@@ -1451,6 +1831,7 @@ app.post(
   async (req: AuthRequest, res) => {
     try {
       const clientId = String(req.params.id);
+      if (!isValidUuid(clientId)) return res.status(400).json({ error: 'Invalid client ID.' });
       const orgId = req.auth!.organization.id;
       const rows = await db
         .select()
@@ -1521,10 +1902,17 @@ app.post(
 app.get('/api/clients/:id/maintenance-report', requireAuth, async (req: AuthRequest, res) => {
   try {
     const clientId = String(req.params.id);
+    if (!isValidUuid(clientId)) return res.status(400).json({ error: 'Invalid client ID.' });
     const { organization, membership, clientRecord } = req.auth!;
     const isAdminOrStaff = ['super_admin', 'agency_admin', 'staff'].includes(membership.role);
 
     if (!isAdminOrStaff && (!clientRecord || clientRecord.id !== clientId)) {
+      await recordUnauthorizedAccess({
+        req,
+        organizationId: organization.id,
+        actorProfileId: req.auth!.profile.id,
+        reason: 'Attempted unauthorized access to another client maintenance report.',
+      });
       return res.status(403).json({ error: 'Access denied to this maintenance report.' });
     }
 
@@ -1649,11 +2037,23 @@ app.get('/api/websites', requireAuth, async (req: AuthRequest, res) => {
       }
     }
 
+    const websiteIds = rows.map((w) => w.id);
+    const configRows =
+      websiteIds.length > 0
+        ? await db
+            .select()
+            .from(deploymentConfigs)
+            .where(inArray(deploymentConfigs.websiteId, websiteIds))
+        : [];
+    const configMap = new Map(configRows.map((c) => [c.websiteId, c]));
+    const defaultTargetHost = getTargetHostFromRequest(req);
+
     return res.json(
       rows.map((w) => ({
         ...w,
         liveUrl: w.liveUrl ? normalizeHttpUrl(w.liveUrl) || w.liveUrl : null,
         clientName: w.clientId ? clientMap.get(w.clientId)?.businessName || null : null,
+        domainStatus: buildWebsiteDomainStatus(w, configMap.get(w.id), defaultTargetHost),
       }))
     );
   } catch (error) {
@@ -1671,13 +2071,35 @@ app.post(
       if (!hasStaffPermission(req.auth!, 'manageWebsites')) {
         return res.status(403).json({ error: 'Insufficient permissions to create websites.' });
       }
-      const { name, clientId, domain, liveUrl, repositoryUrl, hostingProvider, description, scaffoldStarter } =
-        req.body ?? {};
+      const {
+        name,
+        clientId,
+        domain,
+        liveUrl,
+        repositoryUrl,
+        hostingProvider,
+        hostingType,
+        hostingAccountId,
+        category,
+        expiresAt,
+        monitoringIntervalMinutes,
+        description,
+        scaffoldStarter,
+        hideSecrets,
+      } = req.body ?? {};
       if (typeof name !== 'string' || !name.trim()) {
         return res.status(400).json({ error: 'Website name is required.' });
       }
 
       const orgId = req.auth!.organization.id;
+      const quota = await checkWorkspaceQuota(orgId, 'websites');
+      if (!quota.allowed) {
+        return res.status(402).json({
+          error: `Your ${quota.planName} plan allows up to ${quota.limit} websites. Upgrade your plan in Billing to add more websites.`,
+          upgradeRequired: true,
+          ...quota,
+        });
+      }
       let validClientId: string | null = null;
       if (typeof clientId === 'string' && clientId.trim()) {
         const foundClient = await db
@@ -1692,9 +2114,23 @@ app.post(
 
       const safeProvider =
         typeof hostingProvider === 'string' &&
-        ['managed_hosting', 'github_pages', 'custom_domain', 'vercel', 'netlify', 'other'].includes(hostingProvider)
+        ['managed_hosting', 'github_pages', 'custom_domain', 'vercel', 'netlify', 'cpanel', 'vps', 'other'].includes(
+          hostingProvider
+        )
           ? hostingProvider
           : 'managed_hosting';
+
+      const safeHostingType =
+        typeof hostingType === 'string' &&
+        ['managed', 'shared', 'vps', 'static', 'serverless'].includes(hostingType)
+          ? hostingType
+          : 'managed';
+
+      const safeCategory =
+        typeof category === 'string' &&
+        ['business', 'ecommerce', 'saas', 'portfolio', 'landing', 'blog'].includes(category)
+          ? category
+          : 'business';
 
       const [site] = await db
         .insert(websites)
@@ -1706,17 +2142,45 @@ app.post(
           liveUrl: normalizeHttpUrl(liveUrl),
           repositoryUrl: normalizeHttpUrl(repositoryUrl),
           hostingProvider: safeProvider,
+          hostingType: safeHostingType,
+          hostingAccountId:
+            typeof hostingAccountId === 'string' && isValidUuid(hostingAccountId)
+              ? hostingAccountId
+              : null,
+          category: safeCategory,
+          expiresAt:
+            typeof expiresAt === 'string' && !Number.isNaN(Date.parse(expiresAt))
+              ? new Date(expiresAt)
+              : null,
+          monitoringIntervalMinutes:
+            typeof monitoringIntervalMinutes === 'number' && Number.isFinite(monitoringIntervalMinutes)
+              ? Math.max(5, Math.min(1440, Math.round(monitoringIntervalMinutes)))
+              : 15,
           status: 'pending',
           description: typeof description === 'string' ? description.trim().slice(0, 1000) || null : null,
+          hideSecrets: typeof hideSecrets === 'boolean' ? hideSecrets : true,
         })
         .returning();
 
       await db.insert(deploymentConfigs).values({
         websiteId: site.id,
         provider: safeProvider,
-        branch: safeProvider === 'managed_hosting' ? 'main' : 'gh-pages',
+        branch: safeProvider === 'github_pages' ? 'gh-pages' : 'main',
         customDomain: site.domain,
       });
+
+      const domainStatus = site.domain
+        ? await verifyAndPersistWebsiteDomain({
+            websiteId: site.id,
+            domain: site.domain,
+            provider: safeProvider,
+            branch: safeProvider === 'github_pages' ? 'gh-pages' : 'main',
+            targetHost: getTargetHostFromRequest(req),
+          }).catch((err) => {
+            console.error('Auto DNS verification error (website create):', err);
+            return null;
+          })
+        : null;
 
       if (scaffoldStarter !== false) {
         const starter = getStarterWebsiteFiles(site.name, site.domain);
@@ -1743,10 +2207,15 @@ app.post(
         action: 'website.created',
         entityType: 'website',
         entityId: site.id,
-        details: { name: site.name, hostingProvider: site.hostingProvider },
+        details: {
+          name: site.name,
+          hostingProvider: site.hostingProvider,
+          domain: site.domain,
+          domainVerified: domainStatus?.verified ?? false,
+        },
       });
 
-      return res.status(201).json(site);
+      return res.status(201).json({ ...site, domainStatus });
     } catch (error) {
       console.error('Error creating website:', error);
       return res.status(500).json({ error: 'Failed to create website' });
@@ -1816,7 +2285,7 @@ app.get('/api/websites/:id', requireAuth, async (req: AuthRequest, res) => {
       canInviteCollaborators,
       accessLevel,
       client: clientRows[0] ?? null,
-      repository: repoRows[0] ?? null,
+      repository: repoRows[0] ? sanitizeRepositoryRow(repoRows[0]) : null,
       deploymentConfig: configRows[0] ?? null,
       deployments: deploymentRows.map((row) => ({
         ...row,
@@ -1824,7 +2293,10 @@ app.get('/api/websites/:id', requireAuth, async (req: AuthRequest, res) => {
         snapshotFileCount: Number(row.snapshotFileCount || 0),
       })),
       collaborators: collaboratorRows,
-      collaboratorInvites,
+      collaboratorInvites: canInviteCollaborators
+        ? collaboratorInvites
+        : collaboratorInvites.map(({ token: _t, ...rest }) => rest),
+      hostingRootDomain: getConfiguredHostingRootDomain(),
     });
   } catch (error) {
     console.error('Error reading website detail:', error);
@@ -1850,14 +2322,31 @@ app.patch(
         liveUrl,
         repositoryUrl,
         hostingProvider,
+        hostingType,
+        hostingAccountId,
+        category,
+        expiresAt,
+        monitoringIntervalMinutes,
         status,
         description,
         clientCanEdit,
         clientCanInviteCollaborators,
+        hideSecrets,
       } = req.body ?? {};
 
-      const validStatuses = ['active', 'pending', 'attention', 'archived'];
-      const validProviders = ['managed_hosting', 'github_pages', 'custom_domain', 'vercel', 'netlify', 'other'];
+      const validStatuses = ['active', 'pending', 'attention', 'archived', 'suspended'];
+      const validProviders = [
+        'managed_hosting',
+        'github_pages',
+        'custom_domain',
+        'vercel',
+        'netlify',
+        'cpanel',
+        'vps',
+        'other',
+      ];
+      const validHostingTypes = ['managed', 'shared', 'vps', 'static', 'serverless'];
+      const validCategories = ['business', 'ecommerce', 'saas', 'portfolio', 'landing', 'blog'];
 
       let nextClientId = existing.clientId;
       if (clientId !== undefined) {
@@ -1895,6 +2384,30 @@ app.patch(
             typeof hostingProvider === 'string' && validProviders.includes(hostingProvider)
               ? hostingProvider
               : existing.hostingProvider,
+          hostingType:
+            typeof hostingType === 'string' && validHostingTypes.includes(hostingType)
+              ? hostingType
+              : existing.hostingType,
+          hostingAccountId:
+            hostingAccountId === null || hostingAccountId === ''
+              ? null
+              : typeof hostingAccountId === 'string' && isValidUuid(hostingAccountId)
+              ? hostingAccountId
+              : existing.hostingAccountId,
+          category:
+            typeof category === 'string' && validCategories.includes(category)
+              ? category
+              : existing.category,
+          expiresAt:
+            expiresAt === null || expiresAt === ''
+              ? null
+              : typeof expiresAt === 'string' && !Number.isNaN(Date.parse(expiresAt))
+              ? new Date(expiresAt)
+              : existing.expiresAt,
+          monitoringIntervalMinutes:
+            typeof monitoringIntervalMinutes === 'number' && Number.isFinite(monitoringIntervalMinutes)
+              ? Math.max(5, Math.min(1440, Math.round(monitoringIntervalMinutes)))
+              : existing.monitoringIntervalMinutes,
           status:
             typeof status === 'string' && validStatuses.includes(status) ? status : existing.status,
           description: typeof description === 'string' ? description.trim() : existing.description,
@@ -1904,10 +2417,71 @@ app.patch(
             typeof clientCanInviteCollaborators === 'boolean'
               ? clientCanInviteCollaborators
               : existing.clientCanInviteCollaborators,
+          hideSecrets:
+            typeof hideSecrets === 'boolean' ? hideSecrets : existing.hideSecrets,
           updatedAt: new Date(),
         })
         .where(eq(websites.id, existing.id))
         .returning();
+
+      const syncDeploymentProviders = [
+        'managed_hosting',
+        'github_pages',
+        'vercel',
+        'custom_domain',
+        'other',
+      ];
+      if (
+        updated.hostingProvider !== existing.hostingProvider &&
+        syncDeploymentProviders.includes(updated.hostingProvider)
+      ) {
+        const nextBranch = updated.hostingProvider === 'github_pages' ? 'gh-pages' : 'main';
+        await db
+          .insert(deploymentConfigs)
+          .values({
+            websiteId: updated.id,
+            provider: updated.hostingProvider,
+            branch: nextBranch,
+            customDomain: updated.domain,
+          })
+          .onConflictDoUpdate({
+            target: deploymentConfigs.websiteId,
+            set: {
+              provider: updated.hostingProvider,
+              ...(updated.hostingProvider === 'vercel' || updated.hostingProvider === 'managed_hosting'
+                ? { branch: 'main' }
+                : {}),
+              updatedAt: new Date(),
+            },
+          });
+      }
+
+      let domainStatus: DomainDnsSnapshot | null = null;
+      if (domain !== undefined) {
+        if (updated.domain && updated.domain !== existing.domain) {
+          domainStatus = await verifyAndPersistWebsiteDomain({
+            websiteId: updated.id,
+            domain: updated.domain,
+            provider: updated.hostingProvider,
+            targetHost: getTargetHostFromRequest(req),
+          }).catch((err) => {
+            console.error('Auto DNS verification error (website update):', err);
+            return null;
+          });
+        } else if (!updated.domain) {
+          await db
+            .update(deploymentConfigs)
+            .set({
+              customDomain: null,
+              domainVerified: false,
+              domainVerificationResult: null,
+              domainCheckedAt: null,
+              domainDnsRecordsJson: null,
+              updatedAt: new Date(),
+            })
+            .where(eq(deploymentConfigs.websiteId, updated.id));
+        }
+      }
 
       await logActivity({
         organizationId: req.auth!.organization.id,
@@ -1922,13 +2496,465 @@ app.patch(
           status: updated.status,
           clientCanEdit: updated.clientCanEdit,
           clientCanInviteCollaborators: updated.clientCanInviteCollaborators,
+          hideSecrets: updated.hideSecrets,
         },
       });
 
-      return res.json(updated);
+      return res.json({ ...updated, domainStatus });
     } catch (error) {
       console.error('Error updating website:', error);
       return res.status(500).json({ error: 'Failed to update website' });
+    }
+  }
+);
+
+// ============================================================================
+// WEBSITE SECRETS VAULT & EXPOSURE PROTECTION ROUTES
+// ============================================================================
+
+app.get('/api/websites/:id/secrets', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const access = await verifyWebsiteAccess(req.auth!, String(req.params.id));
+    if (!access) return res.status(404).json({ error: 'Website not found or access denied' });
+
+    const rows = await db
+      .select({
+        id: websiteSecrets.id,
+        websiteId: websiteSecrets.websiteId,
+        keyName: websiteSecrets.keyName,
+        category: websiteSecrets.category,
+        maskedPreview: websiteSecrets.maskedPreview,
+        description: websiteSecrets.description,
+        sourcePath: websiteSecrets.sourcePath,
+        createdAt: websiteSecrets.createdAt,
+        updatedAt: websiteSecrets.updatedAt,
+      })
+      .from(websiteSecrets)
+      .where(eq(websiteSecrets.websiteId, access.website.id))
+      .orderBy(websiteSecrets.keyName);
+
+    const isAgencyAdmin = ['super_admin', 'agency_admin'].includes(req.auth!.membership.role);
+    const isAgencyStaff = req.auth!.membership.role === 'staff';
+    const canManageSecrets = isAgencyAdmin || isAgencyStaff || access.canEditFiles;
+
+    return res.json({
+      hideSecrets: access.website.hideSecrets !== false,
+      canManageSecrets,
+      canRevealSecrets: isAgencyAdmin,
+      secrets: rows,
+    });
+  } catch (error) {
+    console.error('Error listing website secrets:', error);
+    return res.status(500).json({ error: 'Failed to load website secrets.' });
+  }
+});
+
+app.post(
+  '/api/websites/:id/secrets',
+  sensitiveActionRateLimitMiddleware,
+  requireAuth,
+  async (req: AuthRequest, res) => {
+    try {
+      const access = await verifyWebsiteAccess(req.auth!, String(req.params.id));
+      if (!access) return res.status(404).json({ error: 'Website not found' });
+
+      const isAgencyActor = ['super_admin', 'agency_admin', 'staff'].includes(req.auth!.membership.role);
+      if (!isAgencyActor && !access.canEditFiles) {
+        return res.status(403).json({ error: 'Insufficient permissions to store website secrets.' });
+      }
+
+      const rawKey = typeof req.body?.keyName === 'string' ? req.body.keyName.trim().toUpperCase() : '';
+      const rawValue = typeof req.body?.value === 'string' ? req.body.value : '';
+      const rawCategory = typeof req.body?.category === 'string' ? req.body.category.trim() : 'env';
+      const rawDescription =
+        typeof req.body?.description === 'string' ? req.body.description.trim().slice(0, 300) || null : null;
+
+      if (!/^[A-Z][A-Z0-9_]{1,120}$/.test(rawKey)) {
+        return res.status(400).json({
+          error: 'Secret key name must use uppercase letters, numbers, and underscores (e.g. PAYSTACK_SECRET_KEY).',
+        });
+      }
+      if (!rawValue.trim()) {
+        return res.status(400).json({ error: 'Secret value cannot be empty.' });
+      }
+      if (rawValue.length > 32768) {
+        return res.status(400).json({ error: 'Secret value exceeds 32 KB limit.' });
+      }
+
+      const validCategories: SecretCategory[] = ['env', 'api_key', 'database', 'certificate', 'other'];
+      const category: SecretCategory = validCategories.includes(rawCategory as SecretCategory)
+        ? (rawCategory as SecretCategory)
+        : 'env';
+
+      const encryptedValue = encryptSecret(rawValue);
+      const maskedPreview = maskSecretValue(rawValue);
+
+      const [saved] = await db
+        .insert(websiteSecrets)
+        .values({
+          websiteId: access.website.id,
+          organizationId: req.auth!.organization.id,
+          keyName: rawKey,
+          category,
+          encryptedValue,
+          maskedPreview,
+          description: rawDescription,
+          sourcePath: null,
+          createdByProfileId: req.auth!.profile.id,
+        })
+        .onConflictDoUpdate({
+          target: [websiteSecrets.websiteId, websiteSecrets.keyName],
+          set: {
+            category,
+            encryptedValue,
+            maskedPreview,
+            description: rawDescription,
+            updatedAt: new Date(),
+          },
+        })
+        .returning({
+          id: websiteSecrets.id,
+          websiteId: websiteSecrets.websiteId,
+          keyName: websiteSecrets.keyName,
+          category: websiteSecrets.category,
+          maskedPreview: websiteSecrets.maskedPreview,
+          description: websiteSecrets.description,
+          sourcePath: websiteSecrets.sourcePath,
+          createdAt: websiteSecrets.createdAt,
+          updatedAt: websiteSecrets.updatedAt,
+        });
+
+      await logActivity({
+        organizationId: req.auth!.organization.id,
+        actorProfileId: req.auth!.profile.id,
+        clientId: access.website.clientId,
+        websiteId: access.website.id,
+        action: 'website.secret_saved',
+        entityType: 'website_secret',
+        entityId: saved.id,
+        details: { keyName: saved.keyName, category: saved.category },
+      });
+
+      return res.status(201).json(saved);
+    } catch (error) {
+      console.error('Error saving website secret:', error);
+      return res.status(500).json({ error: 'Failed to save website secret.' });
+    }
+  }
+);
+
+app.post(
+  '/api/websites/:id/secrets/:secretId/reveal',
+  sensitiveActionRateLimitMiddleware,
+  requireAuth,
+  requireOrgRole(['super_admin', 'agency_admin']),
+  async (req: AuthRequest, res) => {
+    try {
+      const access = await verifyWebsiteAccess(req.auth!, String(req.params.id));
+      if (!access) return res.status(404).json({ error: 'Website not found' });
+
+      const secretId = String(req.params.secretId);
+      if (!isValidUuid(secretId)) return res.status(400).json({ error: 'Invalid secret ID.' });
+
+      const [secretRow] = await db
+        .select()
+        .from(websiteSecrets)
+        .where(and(eq(websiteSecrets.id, secretId), eq(websiteSecrets.websiteId, access.website.id)));
+
+      if (!secretRow) return res.status(404).json({ error: 'Secret not found.' });
+
+      const plaintext = decryptSecret(secretRow.encryptedValue);
+      await logActivity({
+        organizationId: req.auth!.organization.id,
+        actorProfileId: req.auth!.profile.id,
+        clientId: access.website.clientId,
+        websiteId: access.website.id,
+        action: 'website.secret_revealed',
+        entityType: 'website_secret',
+        entityId: secretRow.id,
+        details: { keyName: secretRow.keyName },
+      });
+
+      return res.json({
+        id: secretRow.id,
+        keyName: secretRow.keyName,
+        value: plaintext,
+      });
+    } catch (error) {
+      console.error('Error revealing website secret:', error);
+      return res.status(500).json({ error: 'Failed to decrypt secret value.' });
+    }
+  }
+);
+
+app.delete('/api/websites/:id/secrets/:secretId', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const access = await verifyWebsiteAccess(req.auth!, String(req.params.id));
+    if (!access) return res.status(404).json({ error: 'Website not found' });
+
+    const isAgencyActor = ['super_admin', 'agency_admin', 'staff'].includes(req.auth!.membership.role);
+    if (!isAgencyActor && !access.canEditFiles) {
+      return res.status(403).json({ error: 'Insufficient permissions to delete website secrets.' });
+    }
+
+    const secretId = String(req.params.secretId);
+    if (!isValidUuid(secretId)) return res.status(400).json({ error: 'Invalid secret ID.' });
+
+    const [deleted] = await db
+      .delete(websiteSecrets)
+      .where(and(eq(websiteSecrets.id, secretId), eq(websiteSecrets.websiteId, access.website.id)))
+      .returning({ id: websiteSecrets.id, keyName: websiteSecrets.keyName });
+
+    if (!deleted) return res.status(404).json({ error: 'Secret not found.' });
+
+    await logActivity({
+      organizationId: req.auth!.organization.id,
+      actorProfileId: req.auth!.profile.id,
+      clientId: access.website.clientId,
+      websiteId: access.website.id,
+      action: 'website.secret_deleted',
+      entityType: 'website_secret',
+      entityId: deleted.id,
+      details: { keyName: deleted.keyName },
+    });
+
+    return res.json({ ok: true });
+  } catch (error) {
+    console.error('Error deleting website secret:', error);
+    return res.status(500).json({ error: 'Failed to delete secret.' });
+  }
+});
+
+app.post('/api/websites/:id/secrets/scan', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const access = await verifyWebsiteAccess(req.auth!, String(req.params.id));
+    if (!access) return res.status(404).json({ error: 'Website not found' });
+
+    const files = await db
+      .select({
+        id: websiteFiles.id,
+        path: websiteFiles.path,
+        name: websiteFiles.name,
+        content: websiteFiles.content,
+      })
+      .from(websiteFiles)
+      .where(and(eq(websiteFiles.websiteId, access.website.id), eq(websiteFiles.isDirectory, false)))
+      .orderBy(websiteFiles.path);
+
+    const findings: Array<{
+      fileId: string;
+      filePath: string;
+      ruleId: string;
+      label: string;
+      category: SecretCategory;
+      severity: 'high' | 'critical';
+      line: number;
+      keyName: string | null;
+      maskedPreview: string;
+      isSensitiveFile: boolean;
+    }> = [];
+
+    for (const file of files) {
+      const sensitiveFile = isSensitiveSecretFilePath(file.path);
+      const fileFindings = scanTextForSecrets(file.content, file.path);
+      if (fileFindings.length > 0) {
+        for (const f of fileFindings) {
+          findings.push({
+            fileId: file.id,
+            filePath: file.path,
+            ruleId: f.ruleId,
+            label: f.label,
+            category: f.category,
+            severity: f.severity,
+            line: f.line,
+            keyName: f.keyName,
+            maskedPreview: f.maskedPreview,
+            isSensitiveFile: sensitiveFile,
+          });
+        }
+      } else if (sensitiveFile && file.content.trim() && !file.content.includes('[HIDDEN_SECRET]') && !file.content.includes('hidden by WebManager Pro')) {
+        findings.push({
+          fileId: file.id,
+          filePath: file.path,
+          ruleId: 'sensitive_file',
+          label: 'Protected config / key file',
+          category: 'certificate',
+          severity: 'high',
+          line: 1,
+          keyName: null,
+          maskedPreview: '••••••••',
+          isSensitiveFile: true,
+        });
+      }
+    }
+
+    return res.json({
+      scannedFilesCount: files.length,
+      findingsCount: findings.length,
+      findings,
+    });
+  } catch (error) {
+    console.error('Error scanning website files for secrets:', error);
+    return res.status(500).json({ error: 'Failed to scan website files for secrets.' });
+  }
+});
+
+app.post(
+  '/api/websites/:id/secrets/hide-all',
+  sensitiveActionRateLimitMiddleware,
+  requireAuth,
+  async (req: AuthRequest, res) => {
+    try {
+      const access = await verifyWebsiteAccess(req.auth!, String(req.params.id));
+      if (!access) return res.status(404).json({ error: 'Website not found' });
+
+      const isAgencyActor = ['super_admin', 'agency_admin', 'staff'].includes(req.auth!.membership.role);
+      if (!isAgencyActor && !access.canEditFiles) {
+        return res.status(403).json({ error: 'Insufficient permissions to hide website secrets.' });
+      }
+
+      const files = await db
+        .select()
+        .from(websiteFiles)
+        .where(and(eq(websiteFiles.websiteId, access.website.id), eq(websiteFiles.isDirectory, false)));
+
+      let vaultedCount = 0;
+      let redactedFilesCount = 0;
+      let redactedSecretsCount = 0;
+      const modifiedForSync: Array<{ path: string; name: string; content: string }> = [];
+
+      for (const file of files) {
+        if (!file.content || file.content.startsWith('data:')) continue;
+        const sensitiveFile = isSensitiveSecretFilePath(file.path);
+
+        if (sensitiveFile && /(^|\/)\.env(\.|$)/i.test(file.path)) {
+          const envEntries = parseEnvEntries(file.content);
+          for (const entry of envEntries) {
+            await db
+              .insert(websiteSecrets)
+              .values({
+                websiteId: access.website.id,
+                organizationId: req.auth!.organization.id,
+                keyName: entry.keyName,
+                category: entry.category,
+                encryptedValue: encryptSecret(entry.value),
+                maskedPreview: maskSecretValue(entry.value),
+                description: `Moved from ${file.path}`,
+                sourcePath: file.path,
+                createdByProfileId: req.auth!.profile.id,
+              })
+              .onConflictDoUpdate({
+                target: [websiteSecrets.websiteId, websiteSecrets.keyName],
+                set: {
+                  category: entry.category,
+                  encryptedValue: encryptSecret(entry.value),
+                  maskedPreview: maskSecretValue(entry.value),
+                  sourcePath: file.path,
+                  updatedAt: new Date(),
+                },
+              });
+            vaultedCount++;
+          }
+        }
+
+        const scanned = scanTextForSecrets(file.content, file.path);
+        for (const f of scanned) {
+          if (!f.matchedText || f.matchedText === '[HIDDEN_SECRET]') continue;
+          const baseKey = (f.keyName || f.ruleId.toUpperCase()).replace(/[^A-Z0-9_]/g, '_').slice(0, 80);
+          const uniqueKey = baseKey || `SECRET_${Date.now()}`;
+          await db
+            .insert(websiteSecrets)
+            .values({
+              websiteId: access.website.id,
+              organizationId: req.auth!.organization.id,
+              keyName: uniqueKey,
+              category: f.category,
+              encryptedValue: encryptSecret(f.matchedText),
+              maskedPreview: maskSecretValue(f.matchedText),
+              description: `Moved from ${file.path}:${f.line}`,
+              sourcePath: file.path,
+              createdByProfileId: req.auth!.profile.id,
+            })
+            .onConflictDoUpdate({
+              target: [websiteSecrets.websiteId, websiteSecrets.keyName],
+              set: {
+                encryptedValue: encryptSecret(f.matchedText),
+                maskedPreview: maskSecretValue(f.matchedText),
+                sourcePath: file.path,
+                updatedAt: new Date(),
+              },
+            });
+          vaultedCount++;
+        }
+
+        const { redactedContent, redactedCount } = redactSecretsInText(file.content, file.path);
+        if (redactedCount > 0 || (sensitiveFile && file.isPublished)) {
+          const nextContent = redactedCount > 0 ? redactedContent : file.content;
+          await db
+            .update(websiteFiles)
+            .set({
+              content: nextContent,
+              sizeBytes: Buffer.byteLength(nextContent, 'utf8'),
+              ...(sensitiveFile ? { isPublished: false, publishedContent: null } : {}),
+              updatedByProfileId: req.auth!.profile.id,
+              updatedAt: new Date(),
+            })
+            .where(eq(websiteFiles.id, file.id));
+          if (redactedCount > 0) {
+            redactedFilesCount++;
+            redactedSecretsCount += redactedCount;
+            if (!sensitiveFile) {
+              modifiedForSync.push({ path: file.path, name: file.name, content: nextContent });
+            }
+          }
+        }
+      }
+
+      if (!access.website.hideSecrets) {
+        await db
+          .update(websites)
+          .set({ hideSecrets: true, updatedAt: new Date() })
+          .where(eq(websites.id, access.website.id));
+      }
+
+      const sourceSync =
+        modifiedForSync.length > 0
+          ? await syncWebsiteChangesToSource({
+              organizationId: req.auth!.organization.id,
+              websiteId: access.website.id,
+              actorProfileId: req.auth!.profile.id,
+              commitMessage: `Mask ${redactedSecretsCount} exposed secret(s) via WebManager Pro Secret Protection`,
+              upserts: modifiedForSync,
+              hideSecretsOverride: true,
+            })
+          : undefined;
+
+      await logActivity({
+        organizationId: req.auth!.organization.id,
+        actorProfileId: req.auth!.profile.id,
+        clientId: access.website.clientId,
+        websiteId: access.website.id,
+        action: 'website.secrets_hidden',
+        entityType: 'website',
+        entityId: access.website.id,
+        details: {
+          vaultedCount,
+          redactedFilesCount,
+          redactedSecretsCount,
+          ...(sourceSync ? { sourceSyncStatus: sourceSync.status } : {}),
+        },
+      });
+
+      return res.json({
+        ok: true,
+        vaultedCount,
+        redactedFilesCount,
+        redactedSecretsCount,
+        ...(sourceSync ? { sourceSync } : {}),
+      });
+    } catch (error) {
+      console.error('Error hiding exposed website secrets:', error);
+      return res.status(500).json({ error: 'Failed to hide exposed website secrets.' });
     }
   }
 );
@@ -2072,6 +3098,9 @@ app.post('/api/websites/:id/collaborators', requireAuth, async (req: AuthRequest
 
 app.patch('/api/websites/:id/collaborators/:memberId', requireAuth, async (req: AuthRequest, res) => {
   try {
+    if (!isValidUuid(req.params.memberId)) {
+      return res.status(400).json({ error: 'Invalid collaborator ID.' });
+    }
     const access = await verifyWebsiteAccess(req.auth!, String(req.params.id));
     if (!access || !access.canInviteCollaborators) {
       return res.status(403).json({ error: 'Insufficient permissions to manage collaborators.' });
@@ -2109,6 +3138,9 @@ app.patch('/api/websites/:id/collaborators/:memberId', requireAuth, async (req: 
 
 app.delete('/api/websites/:id/collaborators/:memberId', requireAuth, async (req: AuthRequest, res) => {
   try {
+    if (!isValidUuid(req.params.memberId)) {
+      return res.status(400).json({ error: 'Invalid collaborator ID.' });
+    }
     const access = await verifyWebsiteAccess(req.auth!, String(req.params.id));
     if (!access || !access.canInviteCollaborators) {
       return res.status(403).json({ error: 'Insufficient permissions to remove collaborators.' });
@@ -2163,22 +3195,190 @@ app.get('/api/websites/:id/files', requireAuth, async (req: AuthRequest, res) =>
     const access = await verifyWebsiteAccess(req.auth!, String(req.params.id));
     if (!access) return res.status(404).json({ error: 'Website not found or access denied' });
 
+    const omitCondition = sql<boolean>`(NOT ${websiteFiles.isDirectory} AND (${websiteFiles.sizeBytes} > 262144 OR (${websiteFiles.content} LIKE 'data:%' AND ${websiteFiles.sizeBytes} > 32768)))`;
+
     const files = await db
-      .select()
+      .select({
+        id: websiteFiles.id,
+        websiteId: websiteFiles.websiteId,
+        path: websiteFiles.path,
+        name: websiteFiles.name,
+        isDirectory: websiteFiles.isDirectory,
+        mimeType: websiteFiles.mimeType,
+        sizeBytes: websiteFiles.sizeBytes,
+        isPublished: websiteFiles.isPublished,
+        createdAt: websiteFiles.createdAt,
+        updatedAt: websiteFiles.updatedAt,
+        contentOmitted: omitCondition,
+        content: sql<string>`CASE WHEN ${omitCondition} THEN '' ELSE ${websiteFiles.content} END`,
+        hasUnpublishedChanges: sql<boolean>`(NOT ${websiteFiles.isDirectory} AND (NOT ${websiteFiles.isPublished} OR ${websiteFiles.content} IS DISTINCT FROM COALESCE(${websiteFiles.publishedContent}, '')))`,
+      })
       .from(websiteFiles)
       .where(eq(websiteFiles.websiteId, access.website.id))
       .orderBy(websiteFiles.path);
 
+    const hideSecretsEnabled = access.website.hideSecrets !== false;
+    const isRestrictedReader =
+      req.auth!.membership.role === 'client' ||
+      access.accessLevel === 'viewer' ||
+      req.query.masked === '1';
+
     return res.json({
       canEditFiles: access.canEditFiles,
-      files: files.map(({ publishedContent, ...rest }) => ({
-        ...rest,
-        hasUnpublishedChanges: !rest.isDirectory && (!rest.isPublished || rest.content !== (publishedContent ?? '')),
-      })),
+      files: files.map((file) => {
+        const sensitiveFile = !file.isDirectory && isSensitiveSecretFilePath(file.path);
+        const findings = !file.isDirectory && !file.contentOmitted
+          ? scanTextForSecrets(file.content, file.path)
+          : [];
+        let responseContent = file.content;
+        let secretsMasked = false;
+
+        if (hideSecretsEnabled && isRestrictedReader && !file.isDirectory && !file.contentOmitted) {
+          if (sensitiveFile || findings.length > 0) {
+            responseContent = redactSecretsInText(file.content, file.path).redactedContent;
+            secretsMasked = true;
+          }
+        }
+
+        return {
+          ...file,
+          content: responseContent,
+          publishedContent: null,
+          isSensitiveFile: sensitiveFile,
+          secretCount: findings.length,
+          secretsMasked,
+        };
+      }),
     });
   } catch (error) {
     console.error('Error listing website files:', error);
     return res.status(500).json({ error: 'Failed to list website files' });
+  }
+});
+
+app.get('/api/websites/:id/files/export-zip', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const access = await verifyWebsiteAccess(req.auth!, String(req.params.id));
+    if (!access) return res.status(404).json({ error: 'Website not found' });
+
+    const files = await db
+      .select({
+        path: websiteFiles.path,
+        name: websiteFiles.name,
+        content: websiteFiles.content,
+      })
+      .from(websiteFiles)
+      .where(and(eq(websiteFiles.websiteId, access.website.id), eq(websiteFiles.isDirectory, false)))
+      .orderBy(websiteFiles.path);
+
+    const hideSecretsEnabled = access.website.hideSecrets !== false;
+    const isAgencyAdmin = ['super_admin', 'agency_admin'].includes(req.auth!.membership.role);
+    const allowRawSecrets = isAgencyAdmin && req.query.includeSecrets === '1';
+
+    const zip = new JSZip();
+    let exportedCount = 0;
+    for (const file of files) {
+      const archivePath = String(file.path || file.name || '').replace(/^\/+/, '');
+      if (!archivePath) continue;
+      if (hideSecretsEnabled && !allowRawSecrets && isSensitiveSecretFilePath(archivePath)) {
+        continue;
+      }
+      const rawContent = typeof file.content === 'string' ? file.content : '';
+      if (isDataUrlPayload(rawContent) || isKnownBinaryExtension(file.name)) {
+        let binaryBuf: Buffer | null = null;
+        try {
+          binaryBuf = decodeBinaryAssetBuffer(rawContent);
+        } catch {
+          binaryBuf = null;
+        }
+        if (binaryBuf) {
+          zip.file(archivePath, binaryBuf);
+          exportedCount += 1;
+          continue;
+        }
+      }
+      const safeContent =
+        hideSecretsEnabled && !allowRawSecrets
+          ? redactSecretsInText(rawContent, archivePath).redactedContent
+          : rawContent;
+      zip.file(archivePath, safeContent);
+      exportedCount += 1;
+    }
+
+    if (exportedCount === 0) {
+      zip.file(
+        'README.txt',
+        `No public workspace files were available to export for ${access.website.name}.\n`
+      );
+    }
+
+    const zipBuffer = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
+    const slug = access.website.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'website';
+    res.setHeader('Content-Type', 'application/zip');
+    res.setHeader('Content-Disposition', `attachment; filename="${slug}-source.zip"`);
+    res.setHeader('Content-Length', String(zipBuffer.length));
+    res.setHeader('Cache-Control', 'no-store');
+    return res.status(200).send(zipBuffer);
+  } catch (error) {
+    console.error('Error exporting website ZIP:', error);
+    return res.status(500).json({ error: 'Failed to export website ZIP archive.' });
+  }
+});
+
+app.get('/api/websites/:id/files/:fileId', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const access = await verifyWebsiteAccess(req.auth!, String(req.params.id));
+    if (!access) return res.status(404).json({ error: 'Website not found or access denied' });
+
+    const fileId = String(req.params.fileId);
+    if (!isValidUuid(fileId)) return res.status(400).json({ error: 'Invalid file ID.' });
+    const [file] = await db
+      .select({
+        id: websiteFiles.id,
+        websiteId: websiteFiles.websiteId,
+        path: websiteFiles.path,
+        name: websiteFiles.name,
+        isDirectory: websiteFiles.isDirectory,
+        mimeType: websiteFiles.mimeType,
+        content: websiteFiles.content,
+        sizeBytes: websiteFiles.sizeBytes,
+        isPublished: websiteFiles.isPublished,
+        createdAt: websiteFiles.createdAt,
+        updatedAt: websiteFiles.updatedAt,
+        hasUnpublishedChanges: sql<boolean>`(NOT ${websiteFiles.isDirectory} AND (NOT ${websiteFiles.isPublished} OR ${websiteFiles.content} IS DISTINCT FROM COALESCE(${websiteFiles.publishedContent}, '')))`,
+      })
+      .from(websiteFiles)
+      .where(and(eq(websiteFiles.id, fileId), eq(websiteFiles.websiteId, access.website.id)));
+
+    if (!file) return res.status(404).json({ error: 'File not found' });
+
+    const hideSecretsEnabled = access.website.hideSecrets !== false;
+    const isRestrictedReader =
+      req.auth!.membership.role === 'client' ||
+      access.accessLevel === 'viewer' ||
+      req.query.masked === '1';
+    const sensitiveFile = !file.isDirectory && isSensitiveSecretFilePath(file.path);
+    const findings = !file.isDirectory ? scanTextForSecrets(file.content, file.path) : [];
+    let responseContent = file.content;
+    let secretsMasked = false;
+
+    if (hideSecretsEnabled && isRestrictedReader && !file.isDirectory && (sensitiveFile || findings.length > 0)) {
+      responseContent = redactSecretsInText(file.content, file.path).redactedContent;
+      secretsMasked = true;
+    }
+
+    return res.json({
+      ...file,
+      content: responseContent,
+      contentOmitted: false,
+      publishedContent: null,
+      isSensitiveFile: sensitiveFile,
+      secretCount: findings.length,
+      secretsMasked,
+    });
+  } catch (error) {
+    console.error('Error reading website file:', error);
+    return res.status(500).json({ error: 'Failed to load website file' });
   }
 });
 
@@ -2203,8 +3403,24 @@ app.post(
     const dirFlag = Boolean(isDirectory);
 
     if (!dirFlag && !isAllowedWebFile(name)) {
+      if (isDangerousExecutableFilename(name)) {
+        await recordSecurityEvent({
+          organizationId: req.auth!.organization.id,
+          actorProfileId: req.auth!.profile.id,
+          ipAddress: getClientIp(req),
+          userAgent: req.headers['user-agent'] || null,
+          method: req.method,
+          path: req.originalUrl,
+          feature: 'files',
+          eventType: 'upload.blocked_file',
+          severity: 'high',
+          actionTaken: 'blocked',
+          reason: `Blocked upload of executable file "${name}".`,
+          details: { path: safePath },
+        });
+      }
       return res.status(400).json({
-        error: 'System metadata files like .DS_Store and Thumbs.db cannot be uploaded.',
+        error: 'Executable binaries and system metadata files (.exe, .bat, .ps1, .DS_Store, Thumbs.db) are blocked.',
       });
     }
 
@@ -2219,10 +3435,63 @@ app.post(
       return res.status(400).json({ error: 'File exceeds the 5 MB upload size limit.' });
     }
 
+    if (!dirFlag && access.website.guardianEnabled !== false) {
+      const malCheck = scanSingleFileForMalware(safePath, fileContent);
+      if (malCheck.blocked) {
+        await recordSecurityEvent({
+          organizationId: req.auth!.organization.id,
+          actorProfileId: req.auth!.profile.id,
+          ipAddress: getClientIp(req),
+          userAgent: req.headers['user-agent'] || null,
+          method: req.method,
+          path: req.originalUrl,
+          feature: 'files',
+          eventType: 'malware.upload_blocked',
+          severity: 'critical',
+          actionTaken: 'blocked',
+          reason: `Site Guardian blocked malicious content in "${safePath}": ${malCheck.findings[0]?.title || 'suspicious pattern'}.`,
+          details: { websiteId: access.website.id, path: safePath, findings: malCheck.findings },
+        });
+        await db.insert(websiteSecurityScans).values({
+          organizationId: req.auth!.organization.id,
+          websiteId: access.website.id,
+          triggerType: 'upload_guard',
+          status: 'blocked',
+          score: 35,
+          malwareCount: malCheck.findings.length,
+          breakageCount: 0,
+          headerScore: 100,
+          findingsJson: malCheck.findings,
+          summary: `Blocked unsafe upload to "${safePath}".`,
+        }).catch(() => {});
+        return res.status(400).json({
+          error: `Site Guardian blocked "${safePath}": ${malCheck.findings[0]?.title || 'suspicious code detected'}.`,
+          securityBlocked: true,
+          findings: malCheck.findings,
+        });
+      }
+    }
+
     const existing = await db
       .select()
       .from(websiteFiles)
       .where(and(eq(websiteFiles.websiteId, access.website.id), eq(websiteFiles.path, safePath)));
+
+    const previousBytes = existing[0]?.sizeBytes || 0;
+    const additionalBytes = existing.length > 0 && overwrite && !dirFlag && !existing[0].isDirectory
+      ? Math.max(0, sizeBytes - previousBytes)
+      : existing.length === 0
+      ? sizeBytes
+      : 0;
+    if (additionalBytes > 0) {
+      const storageQuota = await checkWorkspaceStorageQuota(req.auth!.organization.id, additionalBytes);
+      if (!storageQuota.allowed) {
+        return res.status(402).json({
+          error: `Workspace storage limit reached (${storageQuota.maxStorageMb} MB on ${storageQuota.planName} plan). Upgrade your plan in Billing or delete unused files.`,
+        });
+      }
+    }
+
     if (existing.length > 0) {
       if (overwrite && !dirFlag && !existing[0].isDirectory) {
         const [replaced] = await db
@@ -2238,6 +3507,14 @@ app.post(
           .where(eq(websiteFiles.id, existing[0].id))
           .returning();
 
+        const sourceSync = await syncWebsiteChangesToSource({
+          organizationId: req.auth!.organization.id,
+          websiteId: access.website.id,
+          actorProfileId: req.auth!.profile.id,
+          commitMessage: `Update ${replaced.path} from WebManager Pro`,
+          upserts: [{ path: replaced.path, name: replaced.name, content: replaced.content }],
+        });
+
         await logActivity({
           organizationId: req.auth!.organization.id,
           actorProfileId: req.auth!.profile.id,
@@ -2245,12 +3522,13 @@ app.post(
           action: 'file.replaced',
           entityType: 'website_file',
           entityId: replaced.id,
-          details: { path: safePath, sizeBytes },
+          details: { path: safePath, sizeBytes, sourceSyncStatus: sourceSync.status },
         });
 
         return res.status(200).json({
           ...replaced,
           hasUnpublishedChanges: true,
+          sourceSync,
         });
       }
       return res.status(409).json({ error: 'A file or folder already exists at that path.' });
@@ -2271,6 +3549,16 @@ app.post(
       })
       .returning();
 
+    const sourceSync = !created.isDirectory
+      ? await syncWebsiteChangesToSource({
+          organizationId: req.auth!.organization.id,
+          websiteId: access.website.id,
+          actorProfileId: req.auth!.profile.id,
+          commitMessage: `Create ${created.path} from WebManager Pro`,
+          upserts: [{ path: created.path, name: created.name, content: created.content }],
+        })
+      : undefined;
+
     await logActivity({
       organizationId: req.auth!.organization.id,
       actorProfileId: req.auth!.profile.id,
@@ -2278,12 +3566,13 @@ app.post(
       action: dirFlag ? 'file.folder_created' : 'file.created',
       entityType: 'website_file',
       entityId: created.id,
-      details: { path: safePath },
+      details: { path: safePath, ...(sourceSync ? { sourceSyncStatus: sourceSync.status } : {}) },
     });
 
     return res.status(201).json({
       ...created,
       hasUnpublishedChanges: !created.isDirectory,
+      ...(sourceSync ? { sourceSync } : {}),
     });
   } catch (error) {
     console.error('Error creating file:', error);
@@ -2304,6 +3593,7 @@ app.put(
     }
 
     const fileId = String(req.params.fileId);
+    if (!isValidUuid(fileId)) return res.status(400).json({ error: 'Invalid file ID.' });
     const { content } = req.body ?? {};
     if (typeof content !== 'string') {
       return res.status(400).json({ error: 'File content must be a string.' });
@@ -2312,6 +3602,59 @@ app.put(
     const sizeBytes = decodedBinary ? decodedBinary.length : Buffer.byteLength(content, 'utf8');
     if (sizeBytes > MAX_FILE_SIZE_BYTES) {
       return res.status(400).json({ error: 'File exceeds the 5 MB limit.' });
+    }
+
+    const [existingFile] = await db
+      .select({ id: websiteFiles.id, path: websiteFiles.path, sizeBytes: websiteFiles.sizeBytes })
+      .from(websiteFiles)
+      .where(and(eq(websiteFiles.id, fileId), eq(websiteFiles.websiteId, access.website.id)));
+    if (!existingFile) return res.status(404).json({ error: 'File not found' });
+
+    if (access.website.guardianEnabled !== false) {
+      const malCheck = scanSingleFileForMalware(existingFile.path, content);
+      if (malCheck.blocked) {
+        await recordSecurityEvent({
+          organizationId: req.auth!.organization.id,
+          actorProfileId: req.auth!.profile.id,
+          ipAddress: getClientIp(req),
+          userAgent: req.headers['user-agent'] || null,
+          method: req.method,
+          path: req.originalUrl,
+          feature: 'files',
+          eventType: 'malware.save_blocked',
+          severity: 'critical',
+          actionTaken: 'blocked',
+          reason: `Site Guardian blocked malicious edit to "${existingFile.path}": ${malCheck.findings[0]?.title || 'suspicious pattern'}.`,
+          details: { websiteId: access.website.id, path: existingFile.path, findings: malCheck.findings },
+        });
+        await db.insert(websiteSecurityScans).values({
+          organizationId: req.auth!.organization.id,
+          websiteId: access.website.id,
+          triggerType: 'upload_guard',
+          status: 'blocked',
+          score: 35,
+          malwareCount: malCheck.findings.length,
+          breakageCount: 0,
+          headerScore: 100,
+          findingsJson: malCheck.findings,
+          summary: `Blocked unsafe edit in "${existingFile.path}".`,
+        }).catch(() => {});
+        return res.status(400).json({
+          error: `Site Guardian blocked saving "${existingFile.path}": ${malCheck.findings[0]?.title || 'malicious pattern detected'}.`,
+          securityBlocked: true,
+          findings: malCheck.findings,
+        });
+      }
+    }
+
+    const deltaBytes = Math.max(0, sizeBytes - (existingFile.sizeBytes || 0));
+    if (deltaBytes > 0) {
+      const storageQuota = await checkWorkspaceStorageQuota(req.auth!.organization.id, deltaBytes);
+      if (!storageQuota.allowed) {
+        return res.status(402).json({
+          error: `Workspace storage limit reached (${storageQuota.maxStorageMb} MB on ${storageQuota.planName} plan). Upgrade your plan in Billing or reduce file size.`,
+        });
+      }
     }
 
     const [updated] = await db
@@ -2328,6 +3671,14 @@ app.put(
 
     if (!updated) return res.status(404).json({ error: 'File not found' });
 
+    const sourceSync = await syncWebsiteChangesToSource({
+      organizationId: req.auth!.organization.id,
+      websiteId: access.website.id,
+      actorProfileId: req.auth!.profile.id,
+      commitMessage: `Update ${updated.path} from WebManager Pro`,
+      upserts: [{ path: updated.path, name: updated.name, content: updated.content }],
+    });
+
     await logActivity({
       organizationId: req.auth!.organization.id,
       actorProfileId: req.auth!.profile.id,
@@ -2335,12 +3686,13 @@ app.put(
       action: 'file.saved',
       entityType: 'website_file',
       entityId: updated.id,
-      details: { path: updated.path, sizeBytes },
+      details: { path: updated.path, sizeBytes, sourceSyncStatus: sourceSync.status },
     });
 
     return res.json({
       ...updated,
       hasUnpublishedChanges: updated.content !== (updated.publishedContent ?? ''),
+      sourceSync,
     });
   } catch (error) {
     console.error('Error saving file:', error);
@@ -2356,6 +3708,7 @@ app.patch('/api/websites/:id/files/:fileId/rename', requireAuth, async (req: Aut
     }
 
     const fileId = String(req.params.fileId);
+    if (!isValidUuid(fileId)) return res.status(400).json({ error: 'Invalid file ID.' });
     const safeNewPath = normalizeWebsitePath(req.body?.newPath);
     if (!safeNewPath) return res.status(400).json({ error: 'Invalid target path.' });
 
@@ -2368,7 +3721,35 @@ app.patch('/api/websites/:id/files/:fileId/rename', requireAuth, async (req: Aut
     const target = rows[0];
     const newName = safeNewPath.split('/').pop()!;
     if (!target.isDirectory && !isAllowedWebFile(newName)) {
-      return res.status(400).json({ error: 'System metadata filenames like .DS_Store and Thumbs.db are not allowed.' });
+      if (isDangerousExecutableFilename(newName)) {
+        await recordSecurityEvent({
+          organizationId: req.auth!.organization.id,
+          actorProfileId: req.auth!.profile.id,
+          ipAddress: getClientIp(req),
+          userAgent: req.headers['user-agent'] || null,
+          method: req.method,
+          path: req.originalUrl,
+          feature: 'files',
+          eventType: 'upload.blocked_file',
+          severity: 'high',
+          actionTaken: 'blocked',
+          reason: `Blocked renaming file to executable extension "${newName}".`,
+          details: { from: target.path, to: safeNewPath },
+        });
+      }
+      return res.status(400).json({ error: 'Executable extensions and system metadata filenames are not allowed.' });
+    }
+
+    if (safeNewPath === target.path) {
+      return res.json({
+        ...target,
+        sourceSync: {
+          attempted: false,
+          status: 'unchanged',
+          provider: null,
+          message: 'File path is unchanged.',
+        },
+      });
     }
 
     const [updated] = await db
@@ -2378,10 +3759,46 @@ app.patch('/api/websites/:id/files/:fileId/rename', requireAuth, async (req: Aut
         name: newName,
         mimeType: target.isDirectory ? 'inode/directory' : inferMimeType(newName),
         isPublished: false,
+        updatedByProfileId: req.auth!.profile.id,
         updatedAt: new Date(),
       })
       .where(eq(websiteFiles.id, target.id))
       .returning();
+
+    const syncUpserts: Array<{ path: string; name: string; content: string }> = [];
+    if (target.isDirectory) {
+      const descendants = await db
+        .select()
+        .from(websiteFiles)
+        .where(and(eq(websiteFiles.websiteId, access.website.id), like(websiteFiles.path, `${target.path}/%`)));
+      const nowDate = new Date();
+      for (const child of descendants) {
+        const nextChildPath = `${safeNewPath}${child.path.slice(target.path.length)}`;
+        await db
+          .update(websiteFiles)
+          .set({
+            path: nextChildPath,
+            isPublished: false,
+            updatedByProfileId: req.auth!.profile.id,
+            updatedAt: nowDate,
+          })
+          .where(eq(websiteFiles.id, child.id));
+        if (!child.isDirectory) {
+          syncUpserts.push({ path: nextChildPath, name: child.name, content: child.content });
+        }
+      }
+    } else {
+      syncUpserts.push({ path: updated.path, name: updated.name, content: updated.content });
+    }
+
+    const sourceSync = await syncWebsiteChangesToSource({
+      organizationId: req.auth!.organization.id,
+      websiteId: access.website.id,
+      actorProfileId: req.auth!.profile.id,
+      commitMessage: `Rename ${target.path} to ${safeNewPath} from WebManager Pro`,
+      upserts: syncUpserts,
+      deletes: [{ pathOrPrefix: target.path, isDirectoryPrefix: target.isDirectory }],
+    });
 
     await logActivity({
       organizationId: req.auth!.organization.id,
@@ -2390,10 +3807,10 @@ app.patch('/api/websites/:id/files/:fileId/rename', requireAuth, async (req: Aut
       action: 'file.renamed',
       entityType: 'website_file',
       entityId: target.id,
-      details: { from: target.path, to: safeNewPath },
+      details: { from: target.path, to: safeNewPath, sourceSyncStatus: sourceSync.status },
     });
 
-    return res.json(updated);
+    return res.json({ ...updated, sourceSync });
   } catch (error) {
     console.error('Error renaming file:', error);
     return res.status(500).json({ error: 'Failed to rename file (path may already exist)' });
@@ -2408,6 +3825,7 @@ app.delete('/api/websites/:id/files/:fileId', requireAuth, async (req: AuthReque
     }
 
     const fileId = String(req.params.fileId);
+    if (!isValidUuid(fileId)) return res.status(400).json({ error: 'Invalid file ID.' });
     const rows = await db
       .select()
       .from(websiteFiles)
@@ -2428,6 +3846,14 @@ app.delete('/api/websites/:id/files/:fileId', requireAuth, async (req: AuthReque
       await db.delete(websiteFiles).where(eq(websiteFiles.id, target.id));
     }
 
+    const sourceSync = await syncWebsiteChangesToSource({
+      organizationId: req.auth!.organization.id,
+      websiteId: access.website.id,
+      actorProfileId: req.auth!.profile.id,
+      commitMessage: `Delete ${target.path} from WebManager Pro`,
+      deletes: [{ pathOrPrefix: target.path, isDirectoryPrefix: target.isDirectory }],
+    });
+
     await logActivity({
       organizationId: req.auth!.organization.id,
       actorProfileId: req.auth!.profile.id,
@@ -2435,10 +3861,10 @@ app.delete('/api/websites/:id/files/:fileId', requireAuth, async (req: AuthReque
       action: 'file.deleted',
       entityType: 'website_file',
       entityId: target.id,
-      details: { path: target.path },
+      details: { path: target.path, sourceSyncStatus: sourceSync.status },
     });
 
-    return res.json({ ok: true });
+    return res.json({ ok: true, sourceSync });
   } catch (error) {
     console.error('Error deleting file:', error);
     return res.status(500).json({ error: 'Failed to delete file' });
@@ -2451,8 +3877,16 @@ app.get('/api/websites/:id/files/:fileId/download', requireAuth, async (req: Aut
     if (!access) return res.status(404).json({ error: 'Website not found' });
 
     const fileId = String(req.params.fileId);
+    if (!isValidUuid(fileId)) return res.status(400).json({ error: 'Invalid file ID.' });
     const rows = await db
-      .select()
+      .select({
+        id: websiteFiles.id,
+        name: websiteFiles.name,
+        path: websiteFiles.path,
+        mimeType: websiteFiles.mimeType,
+        isDirectory: websiteFiles.isDirectory,
+        content: websiteFiles.content,
+      })
       .from(websiteFiles)
       .where(and(eq(websiteFiles.id, fileId), eq(websiteFiles.websiteId, access.website.id)));
     if (rows.length === 0 || rows[0].isDirectory) {
@@ -2460,59 +3894,47 @@ app.get('/api/websites/:id/files/:fileId/download', requireAuth, async (req: Aut
     }
 
     const file = rows[0];
+    const hideSecretsEnabled = access.website.hideSecrets !== false;
+    const isAgencyAdmin = ['super_admin', 'agency_admin'].includes(req.auth!.membership.role);
+    const allowRawSecrets = isAgencyAdmin && req.query.includeSecrets === '1';
+
+    if (hideSecretsEnabled && !allowRawSecrets && isSensitiveSecretFilePath(file.path)) {
+      return res.status(403).json({
+        error: 'This file is protected by Website Secret Protection and cannot be downloaded directly.',
+      });
+    }
+
     const safeFilename = file.name.replace(/[^a-zA-Z0-9._-]/g, '_');
-    const binaryBuffer =
-      isDataUrlPayload(file.content) || isKnownBinaryExtension(file.name)
-        ? decodeBinaryAssetBuffer(file.content)
-        : null;
+    const rawContent = typeof file.content === 'string' ? file.content : '';
+    let binaryBuffer: Buffer | null = null;
+    if (isDataUrlPayload(rawContent) || isKnownBinaryExtension(file.name)) {
+      try {
+        binaryBuffer = decodeBinaryAssetBuffer(rawContent);
+      } catch {
+        binaryBuffer = null;
+      }
+    }
+    const safeTextContent =
+      !binaryBuffer && hideSecretsEnabled && !allowRawSecrets
+        ? redactSecretsInText(rawContent, file.path).redactedContent
+        : rawContent;
+
     res.setHeader(
       'Content-Type',
       binaryBuffer ? file.mimeType || inferMimeType(file.name) : 'application/octet-stream'
     );
     res.setHeader('Content-Disposition', `attachment; filename="${safeFilename}"`);
-    return res.send(binaryBuffer ?? file.content);
+    res.setHeader('Cache-Control', 'no-store');
+    return res.send(binaryBuffer ?? safeTextContent);
   } catch (error) {
     console.error('Error downloading file:', error);
     return res.status(500).json({ error: 'Failed to download file' });
   }
 });
 
-app.get('/api/websites/:id/files/export-zip', requireAuth, async (req: AuthRequest, res) => {
-  try {
-    const access = await verifyWebsiteAccess(req.auth!, String(req.params.id));
-    if (!access) return res.status(404).json({ error: 'Website not found' });
-
-    const files = await db
-      .select()
-      .from(websiteFiles)
-      .where(and(eq(websiteFiles.websiteId, access.website.id), eq(websiteFiles.isDirectory, false)))
-      .orderBy(websiteFiles.path);
-
-    const zip = new JSZip();
-    for (const file of files) {
-      if (isDataUrlPayload(file.content) || isKnownBinaryExtension(file.name)) {
-        const binaryBuf = decodeBinaryAssetBuffer(file.content);
-        if (binaryBuf) {
-          zip.file(file.path, binaryBuf);
-          continue;
-        }
-      }
-      zip.file(file.path, file.content);
-    }
-
-    const zipBuffer = await zip.generateAsync({ type: 'nodebuffer', compression: 'DEFLATE' });
-    const slug = access.website.name.toLowerCase().replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '') || 'website';
-    res.setHeader('Content-Type', 'application/zip');
-    res.setHeader('Content-Disposition', `attachment; filename="${slug}-source.zip"`);
-    return res.status(200).send(zipBuffer);
-  } catch (error) {
-    console.error('Error exporting website ZIP:', error);
-    return res.status(500).json({ error: 'Failed to export website ZIP archive.' });
-  }
-});
-
 app.post(
   '/api/websites/:id/files/import-zip',
+  sensitiveActionRateLimitMiddleware,
   express.json({ limit: '30mb' }),
   requireAuth,
   async (req: AuthRequest, res) => {
@@ -2566,6 +3988,13 @@ app.post(
       let totalUncompressedBytes = 0;
       let importedCount = 0;
       const skipped: string[] = [];
+      const preparedFiles: Array<{
+        safePath: string;
+        fileName: string;
+        mimeType: string;
+        content: string;
+        sizeBytes: number;
+      }> = [];
 
       for (const entry of rawEntries) {
         const cleanRaw = entry.name.replace(/\\/g, '/').replace(/^\/+/, '');
@@ -2577,7 +4006,24 @@ app.post(
         }
         const fileName = safePath.split('/').pop()!;
         if (!isAllowedWebFile(fileName)) {
-          skipped.push(`${safePath} (system metadata ignored)`);
+          if (isDangerousExecutableFilename(fileName)) {
+            await recordSecurityEvent({
+              organizationId: req.auth!.organization.id,
+              actorProfileId: req.auth!.profile.id,
+              ipAddress: getClientIp(req),
+              userAgent: req.headers['user-agent'] || null,
+              method: req.method,
+              path: req.originalUrl,
+              feature: 'files',
+              eventType: 'upload.blocked_file',
+              severity: 'high',
+              actionTaken: 'blocked',
+              reason: `Blocked executable file "${safePath}" inside ZIP import.`,
+            });
+            skipped.push(`${safePath} (executable file blocked)`);
+          } else {
+            skipped.push(`${safePath} (system metadata ignored)`);
+          }
           continue;
         }
 
@@ -2596,33 +4042,93 @@ app.post(
         const content = binaryPayload
           ? `data:${mimeType};base64,${fileBytes.toString('base64')}`
           : fileBytes.toString('utf8');
+        if (!binaryPayload && access.website.guardianEnabled !== false) {
+          const malCheck = scanSingleFileForMalware(safePath, content);
+          if (malCheck.blocked) {
+            await recordSecurityEvent({
+              organizationId: req.auth!.organization.id,
+              actorProfileId: req.auth!.profile.id,
+              ipAddress: getClientIp(req),
+              userAgent: req.headers['user-agent'] || null,
+              method: req.method,
+              path: req.originalUrl,
+              feature: 'files',
+              eventType: 'malware.zip_entry_blocked',
+              severity: 'critical',
+              actionTaken: 'blocked',
+              reason: `Site Guardian blocked malicious ZIP entry "${safePath}": ${malCheck.findings[0]?.title || 'suspicious code'}.`,
+            });
+            skipped.push(`${safePath} (blocked by Site Guardian)`);
+            continue;
+          }
+        }
+        preparedFiles.push({
+          safePath,
+          fileName,
+          mimeType,
+          content,
+          sizeBytes: fileBytes.length,
+        });
+      }
+
+      if (preparedFiles.length > 0) {
+        const incomingBytes = preparedFiles.reduce((sum, f) => sum + f.sizeBytes, 0);
+        const storageQuota = await checkWorkspaceStorageQuota(req.auth!.organization.id, incomingBytes);
+        if (!storageQuota.allowed) {
+          return res.status(402).json({
+            error: `ZIP import requires ${Math.ceil(incomingBytes / (1024 * 1024))} MB and exceeds your ${storageQuota.planName} plan storage limit (${storageQuota.maxStorageMb} MB).`,
+          });
+        }
+      }
+
+      const dedupedZipFiles = Array.from(
+        new Map(preparedFiles.map((file) => [file.safePath, file])).values()
+      );
+      for (let i = 0; i < dedupedZipFiles.length; i += 20) {
+        const chunk = dedupedZipFiles.slice(i, i + 20);
         await db
           .insert(websiteFiles)
-          .values({
-            websiteId: access.website.id,
-            path: safePath,
-            name: fileName,
-            isDirectory: false,
-            mimeType,
-            content,
-            sizeBytes: fileBytes.length,
-            isPublished: false,
-            updatedByProfileId: req.auth!.profile.id,
-          })
+          .values(
+            chunk.map((file) => ({
+              websiteId: access.website.id,
+              path: file.safePath,
+              name: file.fileName,
+              isDirectory: false,
+              mimeType: file.mimeType,
+              content: file.content,
+              sizeBytes: file.sizeBytes,
+              isPublished: false,
+              updatedByProfileId: req.auth!.profile.id,
+            }))
+          )
           .onConflictDoUpdate({
             target: [websiteFiles.websiteId, websiteFiles.path],
             set: {
-              content,
-              mimeType: inferMimeType(fileName),
-              sizeBytes: fileBytes.length,
+              content: sql`excluded.content`,
+              mimeType: sql`excluded.mime_type`,
+              sizeBytes: sql`excluded.size_bytes`,
               isPublished: false,
-              updatedByProfileId: req.auth!.profile.id,
+              updatedByProfileId: sql`excluded.updated_by_profile_id`,
               updatedAt: new Date(),
             },
           });
-
-        importedCount++;
+        importedCount += chunk.length;
       }
+
+      const sourceSync =
+        dedupedZipFiles.length > 0
+          ? await syncWebsiteChangesToSource({
+              organizationId: req.auth!.organization.id,
+              websiteId: access.website.id,
+              actorProfileId: req.auth!.profile.id,
+              commitMessage: `Import ${dedupedZipFiles.length} ZIP file(s) from WebManager Pro`,
+              upserts: dedupedZipFiles.map((file) => ({
+                path: file.safePath,
+                name: file.fileName,
+                content: file.content,
+              })),
+            })
+          : undefined;
 
       await logActivity({
         organizationId: req.auth!.organization.id,
@@ -2632,10 +4138,14 @@ app.post(
         action: 'file.zip_imported',
         entityType: 'website',
         entityId: access.website.id,
-        details: { importedCount, skippedCount: skipped.length },
+        details: {
+          importedCount,
+          skippedCount: skipped.length,
+          ...(sourceSync ? { sourceSyncStatus: sourceSync.status } : {}),
+        },
       });
 
-      return res.json({ importedCount, skipped });
+      return res.json({ importedCount, skipped, ...(sourceSync ? { sourceSync } : {}) });
     } catch (error) {
       console.error('Error importing ZIP archive:', error);
       return res.status(400).json({ error: 'Invalid or corrupted ZIP archive.' });
@@ -2643,7 +4153,11 @@ app.post(
   }
 );
 
-app.post('/api/websites/:id/files/import-url', requireAuth, async (req: AuthRequest, res) => {
+app.post(
+  '/api/websites/:id/files/import-url',
+  sensitiveActionRateLimitMiddleware,
+  requireAuth,
+  async (req: AuthRequest, res) => {
   try {
     const access = await verifyWebsiteAccess(req.auth!, String(req.params.id));
     if (!access) return res.status(404).json({ error: 'Website not found' });
@@ -2665,32 +4179,88 @@ app.post('/api/websites/:id/files/import-url', requireAuth, async (req: AuthRequ
       return res.status(400).json({ error: 'No importable pages or assets were found at that URL.' });
     }
 
+    const incomingBytes = result.files.reduce((sum, f) => sum + (f.sizeBytes || 0), 0);
+    if (incomingBytes > 0) {
+      const storageQuota = await checkWorkspaceStorageQuota(req.auth!.organization.id, incomingBytes);
+      if (!storageQuota.allowed) {
+        return res.status(402).json({
+          error: `URL import exceeds your ${storageQuota.planName} plan storage limit (${storageQuota.maxStorageMb} MB). Upgrade your plan in Billing.`,
+        });
+      }
+    }
+
+    const cleanUrlFiles: typeof result.files = [];
     for (const file of result.files) {
+      if (access.website.guardianEnabled !== false) {
+        const malCheck = scanSingleFileForMalware(file.path, file.content);
+        if (malCheck.blocked) {
+          await recordSecurityEvent({
+            organizationId: req.auth!.organization.id,
+            actorProfileId: req.auth!.profile.id,
+            ipAddress: getClientIp(req),
+            userAgent: req.headers['user-agent'] || null,
+            method: req.method,
+            path: req.originalUrl,
+            feature: 'files',
+            eventType: 'malware.url_import_blocked',
+            severity: 'high',
+            actionTaken: 'blocked',
+            reason: `Site Guardian blocked suspicious imported file "${file.path}": ${malCheck.findings[0]?.title || 'unsafe pattern'}.`,
+          });
+          result.skipped.push(`${file.path} (blocked by Site Guardian)`);
+          continue;
+        }
+      }
+      cleanUrlFiles.push(file);
+    }
+
+    const dedupedUrlFiles = Array.from(
+      new Map(cleanUrlFiles.map((file) => [file.path, file])).values()
+    );
+    for (let i = 0; i < dedupedUrlFiles.length; i += 20) {
+      const chunk = dedupedUrlFiles.slice(i, i + 20);
       await db
         .insert(websiteFiles)
-        .values({
-          websiteId: access.website.id,
-          path: file.path,
-          name: file.name,
-          isDirectory: false,
-          mimeType: file.mimeType,
-          content: file.content,
-          sizeBytes: file.sizeBytes,
-          isPublished: false,
-          updatedByProfileId: req.auth!.profile.id,
-        })
-        .onConflictDoUpdate({
-          target: [websiteFiles.websiteId, websiteFiles.path],
-          set: {
-            content: file.content,
+        .values(
+          chunk.map((file) => ({
+            websiteId: access.website.id,
+            path: file.path,
+            name: file.name,
+            isDirectory: false,
             mimeType: file.mimeType,
+            content: file.content,
             sizeBytes: file.sizeBytes,
             isPublished: false,
             updatedByProfileId: req.auth!.profile.id,
+          }))
+        )
+        .onConflictDoUpdate({
+          target: [websiteFiles.websiteId, websiteFiles.path],
+          set: {
+            content: sql`excluded.content`,
+            mimeType: sql`excluded.mime_type`,
+            sizeBytes: sql`excluded.size_bytes`,
+            isPublished: false,
+            updatedByProfileId: sql`excluded.updated_by_profile_id`,
             updatedAt: new Date(),
           },
         });
     }
+
+    const sourceSync =
+      dedupedUrlFiles.length > 0
+        ? await syncWebsiteChangesToSource({
+            organizationId: req.auth!.organization.id,
+            websiteId: access.website.id,
+            actorProfileId: req.auth!.profile.id,
+            commitMessage: `Import ${dedupedUrlFiles.length} file(s) from ${result.finalEntryUrl} via WebManager Pro`,
+            upserts: dedupedUrlFiles.map((file) => ({
+              path: file.path,
+              name: file.name,
+              content: file.content,
+            })),
+          })
+        : undefined;
 
     await logActivity({
       organizationId: req.auth!.organization.id,
@@ -2706,6 +4276,7 @@ app.post('/api/websites/:id/files/import-url', requireAuth, async (req: AuthRequ
         assetsImported: result.assetsImported,
         detectedStack: result.detectedStack,
         skippedCount: result.skipped.length,
+        ...(sourceSync ? { sourceSyncStatus: sourceSync.status } : {}),
       },
     });
 
@@ -2716,9 +4287,19 @@ app.post('/api/websites/:id/files/import-url', requireAuth, async (req: AuthRequ
       detectedStack: result.detectedStack,
       finalEntryUrl: result.finalEntryUrl,
       skipped: result.skipped,
+      ...(sourceSync ? { sourceSync } : {}),
     });
   } catch (error) {
     const message = error instanceof Error ? error.message : 'Failed to import website from URL.';
+    if (/Private or reserved IP|Local, internal|Blocked non-public IP|Credentials in URL/i.test(message)) {
+      await recordSsrfAttempt({
+        req,
+        organizationId: req.auth!.organization.id,
+        actorProfileId: req.auth!.profile.id,
+        targetUrl: typeof req.body?.url === 'string' ? req.body.url : '',
+        reason: message,
+      });
+    }
     return res.status(400).json({ error: message });
   }
 });
@@ -2840,7 +4421,11 @@ app.get('/api/github/auth-url', requireAuth, async (req: AuthRequest, res) => {
   });
 });
 
-app.post('/api/github/connect-token', requireAuth, async (req: AuthRequest, res) => {
+app.post(
+  '/api/github/connect-token',
+  sensitiveActionRateLimitMiddleware,
+  requireAuth,
+  async (req: AuthRequest, res) => {
   try {
     const rawToken = typeof req.body?.token === 'string' ? req.body.token.trim() : '';
     if (!rawToken || rawToken.length < 10 || rawToken.length > 300 || /\s/.test(rawToken)) {
@@ -2994,7 +4579,7 @@ const handleGitHubCallback = async (req: express.Request, res: express.Response)
     <script>
       if (window.opener && !window.opener.closed) {
         try {
-          window.opener.postMessage({ type: 'GITHUB_OAUTH_SUCCESS', login: ${JSON.stringify(ghUser.login)} }, '*');
+          window.opener.postMessage({ type: 'GITHUB_OAUTH_SUCCESS', login: ${JSON.stringify(ghUser.login)} }, window.location.origin);
         } catch (e) {}
         window.close();
       } else {
@@ -3086,7 +4671,9 @@ app.post('/api/websites/:id/repository', requireAuth, async (req: AuthRequest, r
       if (!conn) {
         return res.status(400).json({ error: 'Connect GitHub before creating a new repository.' });
       }
-      if (!finalName) return res.status(400).json({ error: 'Repository name is required.' });
+      if (!isValidGitHubIdentifier(finalName)) {
+        return res.status(400).json({ error: 'Enter a valid GitHub repository name (letters, numbers, ".", "_", "-").' });
+      }
       const createdRepo = await githubApiFetch<{
         name: string;
         html_url: string;
@@ -3108,6 +4695,23 @@ app.post('/api/websites/:id/repository', requireAuth, async (req: AuthRequest, r
 
     if (!finalOwner || !finalName) {
       return res.status(400).json({ error: 'Repository owner and name are required.' });
+    }
+    if (!isValidGitHubIdentifier(finalOwner) || !isValidGitHubIdentifier(finalName) || !isValidGitBranch(finalBranch)) {
+      await recordSecurityEvent({
+        organizationId: req.auth!.organization.id,
+        actorProfileId: req.auth!.profile.id,
+        ipAddress: getClientIp(req),
+        userAgent: req.headers['user-agent'] || null,
+        method: req.method,
+        path: req.originalUrl,
+        feature: 'github',
+        eventType: 'github.invalid_identifier',
+        severity: 'medium',
+        actionTaken: 'blocked',
+        reason: 'Blocked invalid GitHub repository owner, name, or branch identifier.',
+        details: { finalOwner, finalName, finalBranch },
+      });
+      return res.status(400).json({ error: 'Invalid GitHub repository owner, name, or branch.' });
     }
 
     const [repo] = await db
@@ -3152,13 +4756,187 @@ app.post('/api/websites/:id/repository', requireAuth, async (req: AuthRequest, r
       details: { repo: `${finalOwner}/${finalName}`, ownershipMode: mode },
     });
 
-    return res.json(repo);
+    return res.json(sanitizeRepositoryRow(repo));
   } catch (error) {
     return handleGitHubRouteError(req, res, error, 'Failed to link repository');
   }
 });
 
-app.post('/api/websites/:id/repository/pull', requireAuth, async (req: AuthRequest, res) => {
+app.post(
+  '/api/websites/:id/repository/webhook',
+  sensitiveActionRateLimitMiddleware,
+  requireAuth,
+  async (req: AuthRequest, res) => {
+    try {
+      const access = await verifyWebsiteAccess(req.auth!, String(req.params.id));
+      if (!access || !access.canEditFiles) {
+        return res.status(403).json({ error: 'Insufficient permissions to configure repository webhooks.' });
+      }
+      const [repo] = await db
+        .select()
+        .from(websiteRepositories)
+        .where(eq(websiteRepositories.websiteId, access.website.id))
+        .limit(1);
+      if (!repo) {
+        return res.status(400).json({ error: 'Link a GitHub repository first before enabling auto-pull webhooks.' });
+      }
+
+      const rawSecret = `whsec_${crypto.randomBytes(24).toString('hex')}`;
+      const [updated] = await db
+        .update(websiteRepositories)
+        .set({
+          webhookEnabled: true,
+          webhookSecretEncrypted: encryptSecret(rawSecret),
+          updatedAt: new Date(),
+        })
+        .where(eq(websiteRepositories.id, repo.id))
+        .returning();
+
+      const appBase = (process.env.APP_URL?.trim() || `${req.protocol}://${req.get('host')}`).replace(/\/+$/, '');
+      const webhookUrl = `${appBase}/api/webhooks/github/${access.website.id}`;
+
+      await logActivity({
+        organizationId: req.auth!.organization.id,
+        actorProfileId: req.auth!.profile.id,
+        websiteId: access.website.id,
+        action: 'repository.webhook_configured',
+        entityType: 'website_repository',
+        entityId: repo.id,
+        details: { repo: `${repo.repoOwner}/${repo.repoName}` },
+      });
+
+      return res.json({
+        repository: sanitizeRepositoryRow(updated),
+        webhookUrl,
+        webhookSecret: rawSecret,
+      });
+    } catch (error) {
+      console.error('Failed to configure GitHub webhook:', error);
+      return res.status(500).json({ error: 'Failed to configure GitHub auto-pull webhook.' });
+    }
+  }
+);
+
+app.delete(
+  '/api/websites/:id/repository/webhook',
+  requireAuth,
+  async (req: AuthRequest, res) => {
+    try {
+      const access = await verifyWebsiteAccess(req.auth!, String(req.params.id));
+      if (!access || !access.canEditFiles) {
+        return res.status(403).json({ error: 'Insufficient permissions to disable repository webhooks.' });
+      }
+      const [repo] = await db
+        .select()
+        .from(websiteRepositories)
+        .where(eq(websiteRepositories.websiteId, access.website.id))
+        .limit(1);
+      if (!repo) return res.json({ ok: true });
+
+      const [updated] = await db
+        .update(websiteRepositories)
+        .set({
+          webhookEnabled: false,
+          webhookSecretEncrypted: null,
+          updatedAt: new Date(),
+        })
+        .where(eq(websiteRepositories.id, repo.id))
+        .returning();
+
+      return res.json({ ok: true, repository: sanitizeRepositoryRow(updated) });
+    } catch (error) {
+      console.error('Failed to disable GitHub webhook:', error);
+      return res.status(500).json({ error: 'Failed to disable GitHub webhook.' });
+    }
+  }
+);
+
+app.post('/api/webhooks/github/:websiteId', publicRateLimitMiddleware, async (req, res) => {
+  try {
+    const websiteId = String(req.params.websiteId || '');
+    if (!isValidUuid(websiteId)) {
+      return res.status(400).json({ error: 'Invalid website identifier.' });
+    }
+    const rawBody = Buffer.isBuffer(req.body)
+      ? req.body
+      : Buffer.from(typeof req.body === 'string' ? req.body : JSON.stringify(req.body || {}));
+    const event = String(req.headers['x-github-event'] || 'push').trim().toLowerCase();
+    const signatureHeader = String(req.headers['x-hub-signature-256'] || '').trim();
+
+    const result = await processIncomingGitHubWebhook({
+      websiteId,
+      event,
+      signatureHeader,
+      rawBody,
+    });
+    return res.status(result.status).json(result.body);
+  } catch (error) {
+    console.error('Incoming GitHub webhook error:', error);
+    return res.status(500).json({ error: 'Webhook processing failed.' });
+  }
+});
+
+type PullJobStatus = {
+  id: string;
+  websiteId: string;
+  status: 'running' | 'completed' | 'failed';
+  stage: string;
+  processedFiles: number;
+  totalFiles: number;
+  skippedCount: number;
+  importedCount?: number;
+  commitSha?: string;
+  branch?: string;
+  error?: string;
+  errorStatus?: number;
+  reconnectRequired?: boolean;
+  updatedAt: number;
+};
+
+const activePullJobs = new Map<string, PullJobStatus>();
+
+function pruneOldPullJobs() {
+  const cutoff = Date.now() - 10 * 60 * 1000;
+  for (const [id, job] of activePullJobs.entries()) {
+    if (job.updatedAt < cutoff && job.status !== 'running') {
+      activePullJobs.delete(id);
+    }
+  }
+}
+
+app.get('/api/websites/:id/repository/pull/:jobId', requireAuth, async (req: AuthRequest, res) => {
+  try {
+    const access = await verifyWebsiteAccess(req.auth!, String(req.params.id));
+    if (!access) return res.status(404).json({ error: 'Website not found' });
+
+    const job = activePullJobs.get(String(req.params.jobId));
+    if (!job || job.websiteId !== access.website.id) {
+      return res.status(404).json({ error: 'Pull job not found or expired.' });
+    }
+    return res.json({
+      jobId: job.id,
+      status: job.status,
+      stage: job.stage,
+      processedFiles: job.processedFiles,
+      totalFiles: job.totalFiles,
+      skippedCount: job.skippedCount,
+      importedCount: job.importedCount,
+      commitSha: job.commitSha,
+      branch: job.branch,
+      error: job.error,
+      reconnectRequired: job.reconnectRequired,
+    });
+  } catch (error) {
+    console.error('Failed to read pull job status:', error);
+    return res.status(500).json({ error: 'Failed to check pull progress.' });
+  }
+});
+
+app.post(
+  '/api/websites/:id/repository/pull',
+  sensitiveActionRateLimitMiddleware,
+  requireAuth,
+  async (req: AuthRequest, res) => {
   try {
     const access = await verifyWebsiteAccess(req.auth!, String(req.params.id));
     if (!access || !access.canEditFiles) {
@@ -3170,104 +4948,403 @@ app.post('/api/websites/:id/repository/pull', requireAuth, async (req: AuthReque
       .from(websiteRepositories)
       .where(eq(websiteRepositories.websiteId, access.website.id));
     if (!repo) return res.status(400).json({ error: 'No GitHub repository is linked to this website.' });
+    if (!isValidGitHubIdentifier(repo.repoOwner) || !isValidGitHubIdentifier(repo.repoName)) {
+      return res.status(400).json({ error: 'Linked GitHub repository identifier is invalid.' });
+    }
 
     const conn = await getDecryptedGitHubToken(req.auth!.organization.id, req.auth!.profile.id);
     if (!conn) return res.status(400).json({ error: 'Connect your GitHub account to pull repository files.' });
 
-    let branchData: { commit: { sha: string } };
+    const ownerEnc = encodeURIComponent(repo.repoOwner);
+    const nameEnc = encodeURIComponent(repo.repoName);
+
+    let resolved: { branch: string | undefined; isEmptyRepo: boolean; defaultBranch: string };
     try {
-      branchData = await githubApiFetch<{ commit: { sha: string } }>(
+      resolved = await resolveGitHubTargetBranch(
         conn.token,
-        `/repos/${repo.repoOwner}/${repo.repoName}/branches/${encodeURIComponent(repo.defaultBranch)}`
+        repo.repoOwner,
+        repo.repoName,
+        repo.defaultBranch || 'main'
       );
     } catch (branchErr) {
-      const msg = branchErr instanceof Error ? branchErr.message : '';
-      if (msg.includes('(404)')) {
+      if (branchErr instanceof GitHubApiError && branchErr.status === 404) {
         return res.status(404).json({
-          error: `Repository "${repo.repoOwner}/${repo.repoName}" or branch "${repo.defaultBranch}" was not found on GitHub. If the repo does not exist yet, click "Create New Repo on GitHub". If it is an empty repo with no commits yet, commit your starter files first using "Commit Source Files to GitHub" (or check if the branch is "master" instead of "main").`,
+          error: `Repository "${repo.repoOwner}/${repo.repoName}" was not found on GitHub or your account lacks access. If the repository has not been created yet, click "Create New Repo on GitHub".`,
         });
       }
       throw branchErr;
     }
-    const treeData = await githubApiFetch<{
-      tree: Array<{ path: string; type: string; sha: string; size?: number }>;
-    }>(conn.token, `/repos/${repo.repoOwner}/${repo.repoName}/git/trees/${branchData.commit.sha}?recursive=1`);
 
-    const blobItems = treeData.tree.filter((item) => item.type === 'blob').slice(0, 200);
-    let importedCount = 0;
-    for (const item of blobItems) {
-      if ((item.size || 0) > MAX_FILE_SIZE_BYTES) continue;
-      const safePath = normalizeWebsitePath(item.path);
-      if (!safePath) continue;
-      const name = safePath.split('/').pop()!;
-      if (!isAllowedWebFile(name)) continue;
-
-      const fileJson = await githubApiFetch<{ content?: string; encoding?: string }>(
-        conn.token,
-        `/repos/${repo.repoOwner}/${repo.repoName}/git/blobs/${item.sha}`
-      );
-      if (!fileJson.content || fileJson.encoding !== 'base64') continue;
-      const mimeType = inferMimeType(name);
-      const rawBase64 = fileJson.content.replace(/\s+/g, '');
-      const decodedBytes = Buffer.from(rawBase64, 'base64');
-      const binaryPayload = isBinaryBuffer(name, decodedBytes);
-      const decoded = binaryPayload
-        ? `data:${mimeType};base64,${rawBase64}`
-        : decodedBytes.toString('utf8');
-
-      await db
-        .insert(websiteFiles)
-        .values({
-          websiteId: access.website.id,
-          path: safePath,
-          name,
-          isDirectory: false,
-          mimeType,
-          content: decoded,
-          sizeBytes: decodedBytes.length,
-          isPublished: true,
-          publishedContent: decoded,
-          updatedByProfileId: req.auth!.profile.id,
-        })
-        .onConflictDoUpdate({
-          target: [websiteFiles.websiteId, websiteFiles.path],
-          set: {
-            content: decoded,
-            mimeType,
-            sizeBytes: decodedBytes.length,
-            updatedByProfileId: req.auth!.profile.id,
-            updatedAt: new Date(),
-          },
-        });
-      importedCount += 1;
+    if (resolved.isEmptyRepo || !resolved.branch) {
+      return res.status(400).json({
+        error: `Repository "${repo.repoOwner}/${repo.repoName}" is empty and has no commits yet. Click "Commit Source Files to GitHub" first to push your starter files.`,
+      });
     }
 
-    await db
-      .update(websiteRepositories)
-      .set({
-        lastCommitSha: branchData.commit.sha,
-        lastSyncedAt: new Date(),
-        updatedAt: new Date(),
-      })
-      .where(eq(websiteRepositories.id, repo.id));
+    const activeBranch = resolved.branch;
+    const branchData = await githubApiFetch<{ commit: { sha: string } }>(
+      conn.token,
+      `/repos/${ownerEnc}/${nameEnc}/branches/${encodeURIComponent(activeBranch)}`,
+      { signal: AbortSignal.timeout(15_000) }
+    );
 
-    await logActivity({
-      organizationId: req.auth!.organization.id,
-      actorProfileId: req.auth!.profile.id,
+    pruneOldPullJobs();
+    const jobId = crypto.randomUUID();
+    const job: PullJobStatus = {
+      id: jobId,
       websiteId: access.website.id,
-      action: 'repository.pulled',
-      entityType: 'website_repository',
-      entityId: repo.id,
-      details: { importedCount, commitSha: branchData.commit.sha },
-    });
+      status: 'running',
+      stage: 'Scanning repository file tree...',
+      processedFiles: 0,
+      totalFiles: 0,
+      skippedCount: 0,
+      branch: activeBranch,
+      commitSha: branchData.commit.sha,
+      updatedAt: Date.now(),
+    };
+    activePullJobs.set(jobId, job);
 
-    return res.json({ importedCount, commitSha: branchData.commit.sha });
+    const orgId = req.auth!.organization.id;
+    const profileId = req.auth!.profile.id;
+
+    const runPullJob = async () => {
+      try {
+        const isIgnoredRepoPath = (candidatePath: string): boolean => {
+          const lower = candidatePath.toLowerCase();
+          return (
+            lower.startsWith('.git/') ||
+            lower.includes('/.git/') ||
+            lower.startsWith('node_modules/') ||
+            lower.includes('/node_modules/') ||
+            lower.startsWith('__macosx/') ||
+            lower.endsWith('/.ds_store') ||
+            lower === '.ds_store' ||
+            lower.endsWith('/thumbs.db')
+          );
+        };
+
+        type TreeBlobItem = { path: string; safePath: string; name: string; sha: string; size: number };
+        const treeData = await githubApiFetch<{
+          tree: Array<{ path: string; type: string; sha: string; size?: number }>;
+        }>(
+          conn.token,
+          `/repos/${ownerEnc}/${nameEnc}/git/trees/${branchData.commit.sha}?recursive=1`,
+          { signal: AbortSignal.timeout(20_000) }
+        );
+
+        let skippedCount = 0;
+        const candidateBlobs: TreeBlobItem[] = [];
+        for (const item of treeData.tree) {
+          if (item.type !== 'blob') continue;
+          if (isIgnoredRepoPath(item.path)) continue;
+          const safePath = normalizeWebsitePath(item.path);
+          if (!safePath) {
+            skippedCount += 1;
+            continue;
+          }
+          const name = safePath.split('/').pop()!;
+          if (!isAllowedWebFile(name)) {
+            skippedCount += 1;
+            continue;
+          }
+          const size = item.size || 0;
+          if (size > MAX_FILE_SIZE_BYTES) {
+            skippedCount += 1;
+            continue;
+          }
+          candidateBlobs.push({ path: item.path, safePath, name, sha: item.sha, size });
+        }
+
+        const limitedBlobs = candidateBlobs.slice(0, 200);
+        if (candidateBlobs.length > 200) {
+          skippedCount += candidateBlobs.length - 200;
+        }
+        job.skippedCount = skippedCount;
+        job.totalFiles = limitedBlobs.length;
+        job.stage = `Downloading ${limitedBlobs.length} files from GitHub...`;
+        job.updatedAt = Date.now();
+
+        type PreparedPulledFile = {
+          path: string;
+          name: string;
+          mimeType: string;
+          content: string;
+          sizeBytes: number;
+        };
+
+        const preparedFiles: PreparedPulledFile[] = [];
+        const validPathMap = new Map<string, TreeBlobItem>();
+        for (const b of limitedBlobs) {
+          validPathMap.set(b.safePath, b);
+        }
+
+        let usedZipball = false;
+        if (limitedBlobs.length > 0) {
+          try {
+            const zipRes = await fetch(
+              `https://api.github.com/repos/${ownerEnc}/${nameEnc}/zipball/${encodeURIComponent(activeBranch)}`,
+              {
+                headers: {
+                  Authorization: `Bearer ${conn.token}`,
+                  Accept: 'application/vnd.github+json',
+                  'X-GitHub-Api-Version': '2022-11-28',
+                  'User-Agent': 'WebManager-Pro',
+                },
+                signal: AbortSignal.timeout(90_000),
+              }
+            );
+
+            if (zipRes.ok) {
+              const zipBuffer = Buffer.from(await zipRes.arrayBuffer());
+              if (zipBuffer.length > 0 && zipBuffer.length <= 220 * 1024 * 1024) {
+                job.stage = 'Extracting repository archive...';
+                job.updatedAt = Date.now();
+                const archive = await JSZip.loadAsync(zipBuffer);
+                const rawEntries = Object.values(archive.files).filter((entry) => !entry.dir);
+                const splitPaths = rawEntries.map((e) =>
+                  e.name.replace(/\\/g, '/').replace(/^\/+/, '').split('/')
+                );
+                const firstSegment = splitPaths[0]?.[0];
+                const stripWrapper =
+                  Boolean(firstSegment) &&
+                  splitPaths.every((parts) => parts.length > 1 && parts[0] === firstSegment);
+
+                const matchedEntries: Array<{ entry: JSZip.JSZipObject; meta: TreeBlobItem }> = [];
+                for (const entry of rawEntries) {
+                  const cleanRaw = entry.name.replace(/\\/g, '/').replace(/^\/+/, '');
+                  const candidateRaw = stripWrapper ? cleanRaw.slice(firstSegment.length + 1) : cleanRaw;
+                  const safePath = normalizeWebsitePath(candidateRaw);
+                  if (!safePath) continue;
+                  const meta = validPathMap.get(safePath);
+                  if (meta) {
+                    matchedEntries.push({ entry, meta });
+                  }
+                }
+
+                for (let i = 0; i < matchedEntries.length; i += 20) {
+                  const batch = matchedEntries.slice(i, i + 20);
+                  const resolvedBatch = await Promise.all(
+                    batch.map(async ({ entry, meta }): Promise<PreparedPulledFile | null> => {
+                      const decodedBytes = await entry.async('nodebuffer');
+                      if (decodedBytes.length > MAX_FILE_SIZE_BYTES) return null;
+
+                      const mimeType = inferMimeType(meta.name);
+                      const binaryPayload = isBinaryBuffer(meta.name, decodedBytes);
+                      const decoded = binaryPayload
+                        ? `data:${mimeType};base64,${decodedBytes.toString('base64')}`
+                        : decodedBytes.toString('utf8');
+
+                      return {
+                        path: meta.safePath,
+                        name: meta.name,
+                        mimeType,
+                        content: decoded,
+                        sizeBytes: decodedBytes.length,
+                      };
+                    })
+                  );
+                  for (const item of resolvedBatch) {
+                    if (item) preparedFiles.push(item);
+                  }
+                }
+                usedZipball = true;
+              }
+            }
+          } catch {
+            // Fall back to batched blob API below
+          }
+        } else {
+          usedZipball = true;
+        }
+
+        if (!usedZipball && limitedBlobs.length > 0) {
+          for (let i = 0; i < limitedBlobs.length; i += 10) {
+            const batch = limitedBlobs.slice(i, i + 10);
+            job.stage = `Downloading files (${Math.min(i + batch.length, limitedBlobs.length)}/${limitedBlobs.length})...`;
+            job.updatedAt = Date.now();
+            const batchResults = await Promise.all(
+              batch.map(async (item): Promise<PreparedPulledFile | null> => {
+                const fileJson = await githubApiFetch<{ content?: string; encoding?: string }>(
+                  conn.token,
+                  `/repos/${ownerEnc}/${nameEnc}/git/blobs/${item.sha}`,
+                  { signal: AbortSignal.timeout(20_000) }
+                );
+                if (!fileJson.content || fileJson.encoding !== 'base64') return null;
+
+                const mimeType = inferMimeType(item.name);
+                const rawBase64 = fileJson.content.replace(/\s+/g, '');
+                const decodedBytes = Buffer.from(rawBase64, 'base64');
+                if (decodedBytes.length > MAX_FILE_SIZE_BYTES) return null;
+
+                const binaryPayload = isBinaryBuffer(item.name, decodedBytes);
+                const decoded = binaryPayload
+                  ? `data:${mimeType};base64,${rawBase64}`
+                  : decodedBytes.toString('utf8');
+
+                return {
+                  path: item.safePath,
+                  name: item.name,
+                  mimeType,
+                  content: decoded,
+                  sizeBytes: decodedBytes.length,
+                };
+              })
+            );
+            for (const f of batchResults) {
+              if (f) preparedFiles.push(f);
+            }
+          }
+        }
+
+        // Batch multi-row SQL upserts bounded by row count (<= 15) and payload bytes (<= 3.5 MB)
+        job.totalFiles = preparedFiles.length;
+        let savedCount = 0;
+        let sqlBatch: PreparedPulledFile[] = [];
+        let sqlBatchChars = 0;
+        const MAX_SQL_BATCH_ROWS = 15;
+        const MAX_SQL_BATCH_CHARS = 3_500_000;
+
+        const flushSqlBatch = async () => {
+          if (sqlBatch.length === 0) return;
+          const chunk = sqlBatch;
+          sqlBatch = [];
+          sqlBatchChars = 0;
+          await db
+            .insert(websiteFiles)
+            .values(
+              chunk.map((file) => ({
+                websiteId: access.website.id,
+                path: file.path,
+                name: file.name,
+                isDirectory: false,
+                mimeType: file.mimeType,
+                content: file.content,
+                sizeBytes: file.sizeBytes,
+                isPublished: false,
+                updatedByProfileId: profileId,
+              }))
+            )
+            .onConflictDoUpdate({
+              target: [websiteFiles.websiteId, websiteFiles.path],
+              set: {
+                content: sql`excluded.content`,
+                mimeType: sql`excluded.mime_type`,
+                sizeBytes: sql`excluded.size_bytes`,
+                isPublished: sql`excluded.is_published`,
+                updatedByProfileId: sql`excluded.updated_by_profile_id`,
+                updatedAt: sql`excluded.updated_at`,
+              },
+            });
+          savedCount += chunk.length;
+          job.processedFiles = savedCount;
+          job.stage = `Saving workspace files (${savedCount}/${preparedFiles.length})...`;
+          job.updatedAt = Date.now();
+        };
+
+        for (const file of preparedFiles) {
+          const itemChars = file.content.length;
+          if (
+            sqlBatch.length > 0 &&
+            (sqlBatch.length >= MAX_SQL_BATCH_ROWS || sqlBatchChars + itemChars > MAX_SQL_BATCH_CHARS)
+          ) {
+            await flushSqlBatch();
+          }
+          sqlBatch.push(file);
+          sqlBatchChars += itemChars;
+        }
+        await flushSqlBatch();
+
+        const importedCount = preparedFiles.length;
+        await db
+          .update(websiteRepositories)
+          .set({
+            defaultBranch: activeBranch,
+            lastCommitSha: branchData.commit.sha,
+            lastSyncedAt: new Date(),
+            updatedAt: new Date(),
+          })
+          .where(eq(websiteRepositories.id, repo.id));
+
+        await logActivity({
+          organizationId: orgId,
+          actorProfileId: profileId,
+          websiteId: access.website.id,
+          action: 'repository.pulled',
+          entityType: 'website_repository',
+          entityId: repo.id,
+          details: { importedCount, skippedCount, commitSha: branchData.commit.sha, branch: activeBranch },
+        });
+
+        job.status = 'completed';
+        job.stage = 'Completed';
+        job.importedCount = importedCount;
+        job.processedFiles = importedCount;
+        job.commitSha = branchData.commit.sha;
+        job.branch = activeBranch;
+        job.updatedAt = Date.now();
+      } catch (err) {
+        if (err instanceof GitHubApiError) {
+          if (err.status === 401) {
+            await clearGitHubConnection(orgId, profileId);
+            job.error =
+              'GitHub authorization expired or was revoked. Please click "Connect GitHub Account" to sign in again.';
+            job.errorStatus = 401;
+            job.reconnectRequired = true;
+          } else {
+            job.error = err.message;
+            job.errorStatus = err.status >= 400 && err.status < 500 ? err.status : 500;
+          }
+        } else {
+          console.error('Failed to pull files from GitHub:', err);
+          job.error = err instanceof Error ? err.message : 'Failed to pull files from GitHub';
+          job.errorStatus = 500;
+        }
+        job.status = 'failed';
+        job.updatedAt = Date.now();
+      }
+    };
+
+    const jobPromise = runPullJob();
+    await Promise.race([
+      jobPromise,
+      new Promise<void>((resolve) => setTimeout(resolve, 2500)),
+    ]);
+
+    const current = activePullJobs.get(jobId)!;
+    if (current.status === 'completed') {
+      return res.json({
+        status: 'completed',
+        importedCount: current.importedCount ?? 0,
+        skippedCount: current.skippedCount,
+        commitSha: current.commitSha,
+        branch: current.branch,
+      });
+    }
+    if (current.status === 'failed') {
+      return res.status(current.errorStatus || 500).json({
+        error: current.error || 'Failed to pull files from GitHub',
+        reconnectRequired: current.reconnectRequired,
+      });
+    }
+
+    return res.status(202).json({
+      status: 'running',
+      jobId: current.id,
+      stage: current.stage,
+      processedFiles: current.processedFiles,
+      totalFiles: current.totalFiles,
+      skippedCount: current.skippedCount,
+    });
   } catch (error) {
     return handleGitHubRouteError(req, res, error, 'Failed to pull files from GitHub');
   }
 });
 
-app.post('/api/websites/:id/repository/commit', requireAuth, async (req: AuthRequest, res) => {
+app.post(
+  '/api/websites/:id/repository/commit',
+  sensitiveActionRateLimitMiddleware,
+  requireAuth,
+  async (req: AuthRequest, res) => {
   try {
     const access = await verifyWebsiteAccess(req.auth!, String(req.params.id));
     if (!access || !access.canEditFiles) {
@@ -3283,6 +5360,9 @@ app.post('/api/websites/:id/repository/commit', requireAuth, async (req: AuthReq
       .from(websiteRepositories)
       .where(eq(websiteRepositories.websiteId, access.website.id));
     if (!repo) return res.status(400).json({ error: 'No GitHub repository linked.' });
+    if (!isValidGitHubIdentifier(repo.repoOwner) || !isValidGitHubIdentifier(repo.repoName)) {
+      return res.status(400).json({ error: 'Linked GitHub repository identifier is invalid.' });
+    }
 
     const conn = await getDecryptedGitHubToken(req.auth!.organization.id, req.auth!.profile.id);
     if (!conn) return res.status(400).json({ error: 'Connect your GitHub account to commit source changes.' });
@@ -3292,53 +5372,45 @@ app.post('/api/websites/:id/repository/commit', requireAuth, async (req: AuthReq
       .from(websiteFiles)
       .where(and(eq(websiteFiles.websiteId, access.website.id), eq(websiteFiles.isDirectory, false)));
 
-    if (files.length === 0) {
-      return res.status(400).json({ error: 'No source files to commit.' });
+    const hideSecretsEnabled = access.website.hideSecrets !== false;
+    const filesToCommit = hideSecretsEnabled
+      ? files.filter((f) => !isSensitiveSecretFilePath(f.path))
+      : files;
+    const skippedSecretFiles = files.length - filesToCommit.length;
+
+    if (filesToCommit.length === 0) {
+      return res.status(400).json({
+        error:
+          skippedSecretFiles > 0
+            ? 'All files in this workspace are protected secret files and were skipped from GitHub commit.'
+            : 'No source files to commit.',
+      });
     }
 
-    const resolvedBranch = await resolveGitHubTargetBranch(
-      conn.token,
-      repo.repoOwner,
-      repo.repoName,
-      repo.defaultBranch || 'main'
-    );
-    let activeBranch = resolvedBranch.branch;
-    let lastSha = repo.lastCommitSha || '';
-
-    for (let idx = 0; idx < files.length; idx++) {
-      const file = files[idx];
-      const encodedPath = encodeGitHubRepoPath(file.path);
-      let existingSha: string | undefined;
-      if (activeBranch) {
-        try {
-          const existing = await githubApiFetch<{ sha: string }>(
-            conn.token,
-            `/repos/${repo.repoOwner}/${repo.repoName}/contents/${encodedPath}?ref=${encodeURIComponent(activeBranch)}`
-          );
-          existingSha = existing.sha;
-        } catch {
-          existingSha = undefined;
-        }
+    let redactedSecretCount = 0;
+    const preparedFiles = filesToCommit.map((file) => {
+      let commitContent = file.content;
+      if (hideSecretsEnabled && !isDataUrlPayload(file.content) && !isKnownBinaryExtension(file.name)) {
+        const sanitized = redactSecretsInText(file.content, file.path);
+        commitContent = sanitized.redactedContent;
+        redactedSecretCount += sanitized.redactedCount;
       }
+      return {
+        path: file.path,
+        base64Content: toGitHubBase64Content(file.name, commitContent),
+      };
+    });
 
-      const result = await githubApiFetch<{ commit: { sha: string } }>(
-        conn.token,
-        `/repos/${repo.repoOwner}/${repo.repoName}/contents/${encodedPath}`,
-        {
-          method: 'PUT',
-          body: JSON.stringify({
-            message: commitMessage,
-            content: toGitHubBase64Content(file.name, file.content),
-            ...(activeBranch ? { branch: activeBranch } : {}),
-            ...(existingSha ? { sha: existingSha } : {}),
-          }),
-        }
-      );
-      lastSha = result.commit.sha;
-      if (!activeBranch) {
-        activeBranch = resolvedBranch.defaultBranch;
-      }
-    }
+    const singleCommit = await pushFilesAsSingleCommit({
+      token: conn.token,
+      owner: repo.repoOwner,
+      repoName: repo.repoName,
+      requestedBranch: repo.defaultBranch || 'main',
+      commitMessage,
+      files: preparedFiles,
+    });
+    const activeBranch = singleCommit.branch;
+    const lastSha = singleCommit.commitSha;
 
     await db
       .update(websiteRepositories)
@@ -3357,10 +5429,21 @@ app.post('/api/websites/:id/repository/commit', requireAuth, async (req: AuthReq
       action: 'repository.committed',
       entityType: 'website_repository',
       entityId: repo.id,
-      details: { message: commitMessage, commitSha: lastSha, fileCount: files.length },
+      details: {
+        message: commitMessage,
+        commitSha: lastSha,
+        fileCount: filesToCommit.length,
+        skippedSecretFiles,
+        redactedSecretCount,
+      },
     });
 
-    return res.json({ commitSha: lastSha, committedFiles: files.length });
+    return res.json({
+      commitSha: lastSha,
+      committedFiles: filesToCommit.length,
+      skippedSecretFiles,
+      redactedSecretCount,
+    });
   } catch (error) {
     return handleGitHubRouteError(req, res, error, 'Failed to commit changes to GitHub');
   }
@@ -3378,7 +5461,20 @@ app.get('/api/websites/:id/deployments', requireAuth, async (req: AuthRequest, r
     const [configRows, historyRows] = await Promise.all([
       db.select().from(deploymentConfigs).where(eq(deploymentConfigs.websiteId, access.website.id)),
       db
-        .select()
+        .select({
+          id: deployments.id,
+          websiteId: deployments.websiteId,
+          triggeredByProfileId: deployments.triggeredByProfileId,
+          provider: deployments.provider,
+          status: deployments.status,
+          commitSha: deployments.commitSha,
+          liveUrl: deployments.liveUrl,
+          logOutput: deployments.logOutput,
+          errorMessage: deployments.errorMessage,
+          createdAt: deployments.createdAt,
+          completedAt: deployments.completedAt,
+          snapshotFileCount: sql<number>`coalesce(jsonb_array_length(${deployments.snapshotFilesJson}), 0)`,
+        })
         .from(deployments)
         .where(eq(deployments.websiteId, access.website.id))
         .orderBy(desc(deployments.createdAt))
@@ -3387,7 +5483,11 @@ app.get('/api/websites/:id/deployments', requireAuth, async (req: AuthRequest, r
 
     return res.json({
       config: configRows[0] ?? null,
-      deployments: historyRows,
+      deployments: historyRows.map((row) => ({
+        ...row,
+        hasSnapshot: Number(row.snapshotFileCount || 0) > 0,
+        snapshotFileCount: Number(row.snapshotFileCount || 0),
+      })),
     });
   } catch (error) {
     console.error('Error reading deployments:', error);
@@ -3405,10 +5505,10 @@ app.put(
       if (!access) return res.status(404).json({ error: 'Website not found' });
 
       const { provider, branch, buildCommand, outputDir, customDomain, autoDeploy } = req.body ?? {};
-      const validProvider = ['managed_hosting', 'github_pages', 'custom_domain', 'other'].includes(provider)
+      const validProvider = ['managed_hosting', 'github_pages', 'vercel', 'custom_domain', 'other'].includes(provider)
         ? provider
         : 'managed_hosting';
-      const defaultBranch = validProvider === 'managed_hosting' ? 'main' : 'gh-pages';
+      const defaultBranch = validProvider === 'github_pages' ? 'gh-pages' : 'main';
 
       const [config] = await db
         .insert(deploymentConfigs)
@@ -3435,12 +5535,38 @@ app.put(
         })
         .returning();
 
+      const normalizedCustomDomain =
+        typeof customDomain === 'string' ? customDomain.trim() || null : null;
+
       await db
         .update(websites)
-        .set({ hostingProvider: validProvider, updatedAt: new Date() })
+        .set({
+          hostingProvider: validProvider,
+          ...(customDomain !== undefined ? { domain: normalizedCustomDomain } : {}),
+          updatedAt: new Date(),
+        })
         .where(eq(websites.id, access.website.id));
 
-      return res.json(config);
+      let updatedConfig = config;
+      if (normalizedCustomDomain) {
+        await verifyAndPersistWebsiteDomain({
+          websiteId: access.website.id,
+          domain: normalizedCustomDomain,
+          provider: validProvider,
+          branch: config.branch,
+          targetHost: getTargetHostFromRequest(req),
+        }).catch((err) => {
+          console.error('Auto DNS verification error (deployment config):', err);
+          return null;
+        });
+        const [refreshed] = await db
+          .select()
+          .from(deploymentConfigs)
+          .where(eq(deploymentConfigs.websiteId, access.website.id));
+        if (refreshed) updatedConfig = refreshed;
+      }
+
+      return res.json(updatedConfig);
     } catch (error) {
       console.error('Error saving deployment config:', error);
       return res.status(500).json({ error: 'Failed to save deployment settings' });
@@ -3450,6 +5576,7 @@ app.put(
 
 app.post(
   '/api/websites/:id/publish',
+  sensitiveActionRateLimitMiddleware,
   requireAuth,
   requireOrgRole(['super_admin', 'agency_admin', 'staff']),
   async (req: AuthRequest, res) => {
@@ -3462,7 +5589,7 @@ app.post(
     const website = access.website;
     const requestedProvider =
       typeof req.body?.provider === 'string' &&
-      ['managed_hosting', 'github_pages', 'custom_domain', 'other'].includes(req.body.provider)
+      ['managed_hosting', 'github_pages', 'vercel', 'custom_domain', 'other'].includes(req.body.provider)
         ? req.body.provider
         : null;
 
@@ -3470,9 +5597,9 @@ app.post(
       const requestedBranch =
         typeof req.body?.branch === 'string' && req.body.branch.trim()
           ? req.body.branch.trim()
-          : requestedProvider === 'managed_hosting'
-          ? 'main'
-          : 'gh-pages';
+          : requestedProvider === 'github_pages'
+          ? 'gh-pages'
+          : 'main';
       const requestedDomain =
         typeof req.body?.customDomain === 'string' ? req.body.customDomain.trim() || null : undefined;
 
@@ -3491,7 +5618,7 @@ app.post(
             provider: requestedProvider,
             branch: requestedBranch,
             ...(requestedDomain !== undefined ? { customDomain: requestedDomain } : {}),
-            ...(req.body?.autoDeploy !== undefined ? { autoDeploy: Boolean(req.body.autoDeploy) } : {}),
+            ...(req.body?.autoDeploy !== undefined ? { autoDeploy: Boolean(req.body?.autoDeploy) } : {}),
             updatedAt: new Date(),
           },
         });
@@ -3520,15 +5647,305 @@ app.post(
       })
       .returning();
 
+    const isGitBackedProvider = provider === 'github_pages' || provider === 'vercel';
+    const [repo] = isGitBackedProvider
+      ? await db
+          .select()
+          .from(websiteRepositories)
+          .where(eq(websiteRepositories.websiteId, website.id))
+      : [];
+    const conn = isGitBackedProvider
+      ? await getDecryptedGitHubToken(req.auth!.organization.id, req.auth!.profile.id)
+      : null;
+    const canPublishToGitHub =
+      isGitBackedProvider && isGitHubConfigured() && Boolean(conn) && Boolean(repo);
+
+    const hostingRootDomain = getConfiguredHostingRootDomain();
+    const isInternalManagedUrl = (rawUrl: string | null | undefined): boolean => {
+      const normalized = normalizeHttpUrl(rawUrl);
+      if (!normalized) return false;
+      try {
+        const parsed = new URL(normalized);
+        if (parsed.pathname.startsWith('/s/')) return true;
+        if (hostingRootDomain && parsed.hostname.endsWith(`.${hostingRootDomain}`)) return true;
+        return false;
+      } catch {
+        return false;
+      }
+    };
+    const resolveExternalVercelUrl = (): string | null => {
+      const customHost = normalizeDomainHostname(config?.customDomain || website.domain);
+      const existingExternal = !isInternalManagedUrl(website.liveUrl)
+        ? normalizeHttpUrl(website.liveUrl)
+        : null;
+      if (config?.customDomain) {
+        const cleanCfgDomain = normalizeDomainHostname(config.customDomain);
+        if (cleanCfgDomain) return `https://${cleanCfgDomain}/`;
+      }
+      if (existingExternal) return existingExternal;
+      if (customHost) return `https://${customHost}/`;
+      return null;
+    };
+
     try {
-      if (provider === 'managed_hosting') {
+      const prePublishFiles = await db
+        .select()
+        .from(websiteFiles)
+        .where(and(eq(websiteFiles.websiteId, website.id), eq(websiteFiles.isDirectory, false)));
+
+      const guardianPreCheck = await runPrePublishGuardianCheck({
+        website,
+        files: prePublishFiles,
+        hostingProvider: provider,
+        actorProfileId: req.auth!.profile.id,
+        ipAddress: getClientIp(req),
+      });
+
+      if (!guardianPreCheck.allowed) {
+        const blockMsg = guardianPreCheck.summary;
+        const blockerDetails = guardianPreCheck.findings
+          .filter((f) => f.blocked)
+          .map((f) => `  - [${f.severity.toUpperCase()}] ${f.title}: ${f.description}`)
+          .join('\n');
+        const [failed] = await db
+          .update(deployments)
+          .set({
+            status: 'failed',
+            errorMessage: blockMsg,
+            logOutput: deployment.logOutput + `Site Guardian Blocked Publish:\n${blockerDetails}\n`,
+            completedAt: new Date(),
+          })
+          .where(eq(deployments.id, deployment.id))
+          .returning();
+
+        return res.status(website.isQuarantined ? 403 : 400).json({
+          error: blockMsg,
+          guardian: guardianPreCheck,
+          deployment: failed,
+        });
+      }
+
+      if (provider === 'vercel') {
         const files = await db
           .select()
           .from(websiteFiles)
           .where(and(eq(websiteFiles.websiteId, website.id), eq(websiteFiles.isDirectory, false)));
 
-        if (files.length === 0) {
-          const message = 'Add at least an index.html file in Source & Files before publishing.';
+        const hideSecretsEnabled = website.hideSecrets !== false;
+        const sensitiveGhFiles = hideSecretsEnabled
+          ? files.filter((f) => isSensitiveSecretFilePath(f.path))
+          : [];
+        const publishableGhRaw = hideSecretsEnabled
+          ? files.filter((f) => !isSensitiveSecretFilePath(f.path))
+          : files;
+
+        let commitSha: string | null = repo?.lastCommitSha || null;
+        let logText = deployment.logOutput;
+        let snapshotPayload: Array<{
+          path: string;
+          name: string;
+          mimeType: string;
+          content: string;
+          sizeBytes: number;
+        }> = [];
+
+        if (canPublishToGitHub && conn && repo && publishableGhRaw.length > 0) {
+          for (const sf of sensitiveGhFiles) {
+            if (sf.isPublished || sf.publishedContent !== null) {
+              await db
+                .update(websiteFiles)
+                .set({ isPublished: false, publishedContent: null, updatedAt: new Date() })
+                .where(eq(websiteFiles.id, sf.id));
+            }
+          }
+
+          let ghRedactedCount = 0;
+          const filesForGh = publishableGhRaw.map((f) => {
+            if (!hideSecretsEnabled || isDataUrlPayload(f.content) || isKnownBinaryExtension(f.name)) {
+              return f;
+            }
+            const { redactedContent, redactedCount } = redactSecretsInText(f.content, f.path);
+            ghRedactedCount += redactedCount;
+            return {
+              ...f,
+              content: redactedContent,
+              sizeBytes: Buffer.byteLength(redactedContent, 'utf8'),
+            };
+          });
+
+          const requestedBranch = (config?.branch || repo.defaultBranch || 'main').trim();
+          const singleCommit = await pushFilesAsSingleCommit({
+            token: conn.token,
+            owner: repo.repoOwner,
+            repoName: repo.repoName,
+            requestedBranch,
+            commitMessage: `Publish ${website.name} (${filesForGh.length} files) via WebManager Pro`,
+            files: filesForGh.map((file) => ({
+              path: file.path,
+              base64Content: toGitHubBase64Content(file.name, file.content),
+            })),
+          });
+
+          const effectiveBranch = singleCommit.branch;
+          commitSha = singleCommit.commitSha;
+          logText +=
+            (singleCommit.createdNewCommit
+              ? `Pushed ${singleCommit.changedFiles} changed file(s) (out of ${singleCommit.totalFiles}) to ${repo.repoOwner}/${repo.repoName}@${effectiveBranch} in 1 single commit (${commitSha.slice(0, 7)}).\n`
+              : `All ${singleCommit.totalFiles} file(s) already matched ${repo.repoOwner}/${repo.repoName}@${effectiveBranch} (${commitSha.slice(0, 7)}) — 0 new commits needed.\n`) +
+            (sensitiveGhFiles.length > 0 || ghRedactedCount > 0
+              ? `Secret Protection: Skipped ${sensitiveGhFiles.length} secret file(s) and masked ${ghRedactedCount} inline secret(s).\n`
+              : '') +
+            `Vercel Git integration will automatically build and deploy ${repo.repoOwner}/${repo.repoName}@${effectiveBranch}.\n`;
+
+          await db
+            .update(websiteRepositories)
+            .set({
+              defaultBranch: effectiveBranch,
+              lastCommitSha: commitSha,
+              lastSyncedAt: new Date(),
+              updatedAt: new Date(),
+            })
+            .where(eq(websiteRepositories.id, repo.id));
+
+          if (config && config.branch !== effectiveBranch) {
+            await db
+              .update(deploymentConfigs)
+              .set({ branch: effectiveBranch, updatedAt: new Date() })
+              .where(eq(deploymentConfigs.id, config.id));
+          }
+
+          for (const file of filesForGh) {
+            if (!file.isPublished || file.publishedContent !== file.content) {
+              await db
+                .update(websiteFiles)
+                .set({ isPublished: true, publishedContent: file.content, updatedAt: new Date() })
+                .where(eq(websiteFiles.id, file.id));
+            }
+          }
+
+          snapshotPayload = filesForGh.map((f) => ({
+            path: f.path,
+            name: f.name,
+            mimeType: f.mimeType,
+            content: f.content,
+            sizeBytes: f.sizeBytes,
+          }));
+        }
+
+        const vercelLiveUrl = resolveExternalVercelUrl();
+        if (!vercelLiveUrl && !(canPublishToGitHub && publishableGhRaw.length > 0)) {
+          const message =
+            'Set your Vercel Live Website URL (for example, https://your-app.vercel.app/) in Overview, or link and connect your GitHub repository so Publish Now can push commits to trigger Vercel.';
+          const [failed] = await db
+            .update(deployments)
+            .set({
+              status: 'failed',
+              errorMessage: message,
+              logOutput: logText + `Blocked: ${message}\n`,
+              completedAt: new Date(),
+            })
+            .where(eq(deployments.id, deployment.id))
+            .returning();
+
+          return res.status(400).json({ error: message, deployment: failed });
+        }
+
+        if (!(canPublishToGitHub && publishableGhRaw.length > 0)) {
+          const syncReason = !repo
+            ? 'No GitHub repository linked in WebManager Pro; keeping external Vercel deployment URL active without overwriting with static /s/ hosting.'
+            : !conn
+            ? 'GitHub account is not connected for this user; keeping external Vercel deployment URL active without overwriting with static /s/ hosting.'
+            : 'Workspace has no editable source files queued for commit; keeping external Vercel deployment URL active.';
+          logText += `${syncReason}\n`;
+        }
+
+        if (vercelLiveUrl) {
+          logText += `Vercel live URL active at ${vercelLiveUrl}\n`;
+        } else {
+          logText += 'Tip: Add your Vercel Live Website URL (e.g. https://your-app.vercel.app/) in Overview so Open Live Site and Uptime Monitor point directly to it.\n';
+        }
+
+        const [completed] = await db
+          .update(deployments)
+          .set({
+            provider: 'vercel',
+            status: 'published',
+            commitSha,
+            liveUrl: vercelLiveUrl,
+            logOutput: logText,
+            snapshotFilesJson: snapshotPayload,
+            completedAt: new Date(),
+          })
+          .where(eq(deployments.id, deployment.id))
+          .returning();
+
+        await db
+          .update(websites)
+          .set({
+            status: 'active',
+            hostingProvider: 'vercel',
+            ...(vercelLiveUrl ? { liveUrl: vercelLiveUrl } : {}),
+            lastPublishedAt: new Date(),
+            updatedAt: new Date(),
+          })
+          .where(eq(websites.id, website.id));
+
+        await logActivity({
+          organizationId: req.auth!.organization.id,
+          actorProfileId: req.auth!.profile.id,
+          clientId: website.clientId,
+          websiteId: website.id,
+          action: 'website.published',
+          entityType: 'deployment',
+          entityId: completed.id,
+          details: {
+            provider: 'vercel',
+            liveUrl: vercelLiveUrl,
+            commitSha,
+            fileCount: snapshotPayload.length,
+          },
+        });
+
+        await captureVerifiedSiteBaseline(website.id).catch(() => {});
+
+        return res.json({
+          deployment: {
+            ...completed,
+            snapshotFilesJson: undefined,
+            hasSnapshot: snapshotPayload.length > 0,
+            snapshotFileCount: snapshotPayload.length,
+          },
+        });
+      }
+
+      if (!canPublishToGitHub) {
+        const fallbackReason =
+          provider === 'github_pages'
+            ? !isGitHubConfigured()
+              ? 'GitHub OAuth is not configured on this server; published directly to WebManager Hosted instead.'
+              : !conn
+              ? 'GitHub account is not connected for this user; published directly to WebManager Hosted instead.'
+              : 'No GitHub repository is linked to this website; published directly to WebManager Hosted instead.'
+            : null;
+
+        const files = await db
+          .select()
+          .from(websiteFiles)
+          .where(and(eq(websiteFiles.websiteId, website.id), eq(websiteFiles.isDirectory, false)));
+
+        const hideSecretsEnabled = website.hideSecrets !== false;
+        const sensitiveFiles = hideSecretsEnabled
+          ? files.filter((f) => isSensitiveSecretFilePath(f.path))
+          : [];
+        const publishableRaw = hideSecretsEnabled
+          ? files.filter((f) => !isSensitiveSecretFilePath(f.path))
+          : files;
+
+        if (publishableRaw.length === 0) {
+          const message =
+            sensitiveFiles.length > 0
+              ? 'Only protected secret files exist in this workspace. Add public files such as index.html before publishing.'
+              : 'Add at least an index.html file in Source & Files before publishing.';
           const [failed] = await db
             .update(deployments)
             .set({
@@ -3543,7 +5960,32 @@ app.post(
           return res.status(400).json({ error: message, deployment: failed });
         }
 
-        const sortedFiles = [...files].sort((a, b) => a.path.localeCompare(b.path));
+        // Ensure protected secret files are never marked published
+        for (const sf of sensitiveFiles) {
+          if (sf.isPublished || sf.publishedContent !== null) {
+            await db
+              .update(websiteFiles)
+              .set({ isPublished: false, publishedContent: null, updatedAt: new Date() })
+              .where(eq(websiteFiles.id, sf.id));
+          }
+        }
+
+        let redactedSecretsTotal = 0;
+        const sortedFiles = [...publishableRaw]
+          .sort((a, b) => a.path.localeCompare(b.path))
+          .map((f) => {
+            if (!hideSecretsEnabled || isDataUrlPayload(f.content) || isKnownBinaryExtension(f.name)) {
+              return f;
+            }
+            const { redactedContent, redactedCount } = redactSecretsInText(f.content, f.path);
+            redactedSecretsTotal += redactedCount;
+            return {
+              ...f,
+              content: redactedContent,
+              sizeBytes: Buffer.byteLength(redactedContent, 'utf8'),
+            };
+          });
+
         const hasher = crypto.createHash('sha256');
         for (const f of sortedFiles) {
           hasher.update(`${f.path}\0${f.content}\0`);
@@ -3551,15 +5993,27 @@ app.post(
         const snapshotSha = hasher.digest('hex');
 
         for (const file of sortedFiles) {
-          await db
-            .update(websiteFiles)
-            .set({ isPublished: true, publishedContent: file.content, updatedAt: new Date() })
-            .where(eq(websiteFiles.id, file.id));
+          if (!file.isPublished || file.publishedContent !== file.content) {
+            await db
+              .update(websiteFiles)
+              .set({ isPublished: true, publishedContent: file.content, updatedAt: new Date() })
+              .where(eq(websiteFiles.id, file.id));
+          }
         }
 
         const rawBase = process.env.APP_URL?.trim() || `${req.protocol}://${req.get('host')}`;
         const appBaseUrl = rawBase.replace(/\/+$/, '');
-        const hostedUrl = `${appBaseUrl}/sites/${website.id}/`;
+        const shortSlug = await getUniqueWebsiteShortSlug(website);
+        const verifiedDomain =
+          config?.domainVerified && (config?.customDomain || website.domain)
+            ? normalizeDomainHostname(config?.customDomain || website.domain)
+            : null;
+        const hostedUrl =
+          provider === 'custom_domain' && verifiedDomain
+            ? `https://${verifiedDomain}/`
+            : hostingRootDomain
+            ? `https://${shortSlug}.${hostingRootDomain}/`
+            : `${appBaseUrl}/s/${shortSlug}/`;
 
         const previewList = sortedFiles
           .slice(0, 12)
@@ -3567,13 +6021,20 @@ app.post(
           .join('\n');
         const extraLine =
           sortedFiles.length > 12 ? `\n  ...and ${sortedFiles.length - 12} more file(s)` : '';
+        const secretProtectionNote =
+          sensitiveFiles.length > 0 || redactedSecretsTotal > 0
+            ? `\nSecret Protection: Excluded ${sensitiveFiles.length} secret file(s) and masked ${redactedSecretsTotal} inline secret(s) before publishing.\n`
+            : '';
 
+        const effectiveProvider = provider === 'github_pages' ? 'managed_hosting' : provider;
         const logText =
           deployment.logOutput +
+          (fallbackReason ? `Note: ${fallbackReason}\n` : '') +
           `Snapshotted ${sortedFiles.length} file(s) from database workspace (snapshot ${snapshotSha.slice(0, 7)}):\n` +
           previewList +
           extraLine +
-          `\nPublished live on WebManager Pro Hosting at ${hostedUrl}\n`;
+          secretProtectionNote +
+          `\nPublished live at ${hostedUrl}\n`;
 
         const snapshotPayload = sortedFiles.map((f) => ({
           path: f.path,
@@ -3586,6 +6047,7 @@ app.post(
         const [completed] = await db
           .update(deployments)
           .set({
+            provider: effectiveProvider,
             status: 'published',
             commitSha: snapshotSha,
             liveUrl: hostedUrl,
@@ -3600,7 +6062,7 @@ app.post(
           .update(websites)
           .set({
             status: 'active',
-            hostingProvider: 'managed_hosting',
+            hostingProvider: effectiveProvider,
             liveUrl: hostedUrl,
             lastPublishedAt: new Date(),
             updatedAt: new Date(),
@@ -3628,11 +6090,18 @@ app.post(
           entityType: 'deployment',
           entityId: completed.id,
           details: {
-            provider: 'managed_hosting',
+            provider: effectiveProvider,
             liveUrl: hostedUrl,
             snapshotSha,
             fileCount: sortedFiles.length,
           },
+        });
+
+        const postVerify = await verifyPublishedSiteAndAutoRollback({
+          websiteId: website.id,
+          currentDeploymentId: completed.id,
+          hostedUrl,
+          isInternalManagedHost: true,
         });
 
         return res.json({
@@ -3642,60 +6111,15 @@ app.post(
             hasSnapshot: snapshotPayload.length > 0,
             snapshotFileCount: snapshotPayload.length,
           },
+          guardian: {
+            preCheck: guardianPreCheck,
+            postVerify,
+          },
         });
       }
 
-      if (provider !== 'github_pages') {
-        const message = `Hosting provider "${provider}" has no external deployment credentials configured. Switch to WebManager Hosted (Instant Live URL) for one-click publishing, or configure GitHub Pages.`;
-        const [failed] = await db
-          .update(deployments)
-          .set({
-            status: 'failed',
-            errorMessage: message,
-            logOutput: deployment.logOutput + `Error: ${message}\n`,
-            completedAt: new Date(),
-          })
-          .where(eq(deployments.id, deployment.id))
-          .returning();
-
-        return res.status(400).json({ error: message, deployment: failed });
-      }
-
-      const [repo] = await db
-        .select()
-        .from(websiteRepositories)
-        .where(eq(websiteRepositories.websiteId, website.id));
-      const conn = await getDecryptedGitHubToken(req.auth!.organization.id, req.auth!.profile.id);
-
-      if (!isGitHubConfigured() || !conn || !repo) {
-        const missingReason = !isGitHubConfigured()
-          ? 'Server GitHub OAuth credentials (GITHUB_CLIENT_ID / GITHUB_CLIENT_SECRET) are not configured.'
-          : !conn
-          ? 'Connect your GitHub account in GitHub Integration before publishing to GitHub Pages.'
-          : 'Link a GitHub repository to this website before publishing to GitHub Pages.';
-
-        const [failed] = await db
-          .update(deployments)
-          .set({
-            status: 'failed',
-            errorMessage: missingReason,
-            logOutput: deployment.logOutput + `Blocked: ${missingReason}\n`,
-            completedAt: new Date(),
-          })
-          .where(eq(deployments.id, deployment.id))
-          .returning();
-
-        await logActivity({
-          organizationId: req.auth!.organization.id,
-          actorProfileId: req.auth!.profile.id,
-          websiteId: website.id,
-          action: 'deployment.failed',
-          entityType: 'deployment',
-          entityId: deployment.id,
-          details: { reason: missingReason },
-        });
-
-        return res.status(400).json({ error: missingReason, deployment: failed });
+      if (!conn || !repo) {
+        throw new Error('GitHub connection or repository is missing.');
       }
 
       const files = await db
@@ -3703,54 +6127,70 @@ app.post(
         .from(websiteFiles)
         .where(and(eq(websiteFiles.websiteId, website.id), eq(websiteFiles.isDirectory, false)));
 
-      const requestedBranch = (config?.branch || repo.defaultBranch || 'main').trim();
-      const resolvedBranch = await resolveGitHubTargetBranch(
-        conn.token,
-        repo.repoOwner,
-        repo.repoName,
-        requestedBranch
-      );
-      let activeBranch = resolvedBranch.branch;
-      const effectiveBranch = activeBranch || resolvedBranch.defaultBranch;
+      const hideSecretsEnabled = website.hideSecrets !== false;
+      const sensitiveGhFiles = hideSecretsEnabled
+        ? files.filter((f) => isSensitiveSecretFilePath(f.path))
+        : [];
+      const publishableGhRaw = hideSecretsEnabled
+        ? files.filter((f) => !isSensitiveSecretFilePath(f.path))
+        : files;
 
-      let lastSha = repo.lastCommitSha || '';
-      let logText =
-        deployment.logOutput +
-        `Pushing ${files.length} files to ${repo.repoOwner}/${repo.repoName}@${effectiveBranch}...\n`;
-
-      for (const file of files) {
-        const encodedPath = encodeGitHubRepoPath(file.path);
-        let existingSha: string | undefined;
-        if (activeBranch) {
-          try {
-            const existing = await githubApiFetch<{ sha: string }>(
-              conn.token,
-              `/repos/${repo.repoOwner}/${repo.repoName}/contents/${encodedPath}?ref=${encodeURIComponent(activeBranch)}`
-            );
-            existingSha = existing.sha;
-          } catch {
-            existingSha = undefined;
-          }
-        }
-
-        const commitRes = await githubApiFetch<{ commit: { sha: string } }>(
-          conn.token,
-          `/repos/${repo.repoOwner}/${repo.repoName}/contents/${encodedPath}`,
-          {
-            method: 'PUT',
-            body: JSON.stringify({
-              message: `Publish ${file.path} via WebManager Pro`,
-              content: toGitHubBase64Content(file.name, file.content),
-              ...(activeBranch ? { branch: activeBranch } : {}),
-              ...(existingSha ? { sha: existingSha } : {}),
-            }),
-          }
-        );
-        lastSha = commitRes.commit.sha;
-        if (!activeBranch) {
-          activeBranch = resolvedBranch.defaultBranch;
+      for (const sf of sensitiveGhFiles) {
+        if (sf.isPublished || sf.publishedContent !== null) {
+          await db
+            .update(websiteFiles)
+            .set({ isPublished: false, publishedContent: null, updatedAt: new Date() })
+            .where(eq(websiteFiles.id, sf.id));
         }
       }
+
+      let ghRedactedCount = 0;
+      const filesForGh = publishableGhRaw.map((f) => {
+        if (!hideSecretsEnabled || isDataUrlPayload(f.content) || isKnownBinaryExtension(f.name)) {
+          return f;
+        }
+        const { redactedContent, redactedCount } = redactSecretsInText(f.content, f.path);
+        ghRedactedCount += redactedCount;
+        return {
+          ...f,
+          content: redactedContent,
+          sizeBytes: Buffer.byteLength(redactedContent, 'utf8'),
+        };
+      });
+
+      const requestedBranch = (config?.branch || repo.defaultBranch || 'main').trim();
+      const singleCommit = await pushFilesAsSingleCommit({
+        token: conn.token,
+        owner: repo.repoOwner,
+        repoName: repo.repoName,
+        requestedBranch,
+        commitMessage: `Publish ${website.name} (${filesForGh.length} files) via WebManager Pro`,
+        files: filesForGh.map((file) => ({
+          path: file.path,
+          base64Content: toGitHubBase64Content(file.name, file.content),
+        })),
+      });
+
+      const effectiveBranch = singleCommit.branch;
+      const lastSha = singleCommit.commitSha;
+      let logText =
+        deployment.logOutput +
+        (singleCommit.createdNewCommit
+          ? `Pushed ${singleCommit.changedFiles} changed file(s) (out of ${singleCommit.totalFiles}) to ${repo.repoOwner}/${repo.repoName}@${effectiveBranch} in 1 single commit (${lastSha.slice(0, 7)}).\n`
+          : `All ${singleCommit.totalFiles} file(s) already matched ${repo.repoOwner}/${repo.repoName}@${effectiveBranch} (${lastSha.slice(0, 7)}) — 0 new commits needed.\n`) +
+        (sensitiveGhFiles.length > 0 || ghRedactedCount > 0
+          ? `Secret Protection: Skipped ${sensitiveGhFiles.length} secret file(s) and masked ${ghRedactedCount} inline secret(s).\n`
+          : '');
+
+      await db
+        .update(websiteRepositories)
+        .set({
+          defaultBranch: effectiveBranch,
+          lastCommitSha: lastSha,
+          lastSyncedAt: new Date(),
+          updatedAt: new Date(),
+        })
+        .where(eq(websiteRepositories.id, repo.id));
 
       if (config && config.branch !== effectiveBranch) {
         await db
@@ -3791,15 +6231,17 @@ app.post(
 
       logText += `GitHub Pages active at ${pagesUrl} (commit ${lastSha.slice(0, 7)})\n`;
 
-      // Mark all files published with snapshot
-      for (const file of files) {
-        await db
-          .update(websiteFiles)
-          .set({ isPublished: true, publishedContent: file.content, updatedAt: new Date() })
-          .where(eq(websiteFiles.id, file.id));
+      // Mark all published files with sanitized snapshot (skip rows already matching)
+      for (const file of filesForGh) {
+        if (!file.isPublished || file.publishedContent !== file.content) {
+          await db
+            .update(websiteFiles)
+            .set({ isPublished: true, publishedContent: file.content, updatedAt: new Date() })
+            .where(eq(websiteFiles.id, file.id));
+        }
       }
 
-      const snapshotPayload = files.map((f) => ({
+      const snapshotPayload = filesForGh.map((f) => ({
         path: f.path,
         name: f.name,
         mimeType: f.mimeType,
@@ -3840,6 +6282,8 @@ app.post(
         entityId: completed.id,
         details: { liveUrl: pagesUrl, commitSha: lastSha },
       });
+
+      await captureVerifiedSiteBaseline(website.id).catch(() => {});
 
       return res.json({
         deployment: {
@@ -3886,6 +6330,7 @@ app.post(
 
 app.post(
   '/api/websites/:id/deployments/:deploymentId/rollback',
+  sensitiveActionRateLimitMiddleware,
   requireAuth,
   requireOrgRole(['super_admin', 'agency_admin', 'staff']),
   async (req: AuthRequest, res) => {
@@ -3897,6 +6342,9 @@ app.post(
       }
 
       const targetId = String(req.params.deploymentId);
+      if (!isValidUuid(targetId)) {
+        return res.status(400).json({ error: 'Invalid deployment ID.' });
+      }
       const [targetDep] = await db
         .select()
         .from(deployments)
@@ -3908,12 +6356,32 @@ app.post(
         return res.status(400).json({ error: 'This deployment does not contain a restorable file snapshot.' });
       }
 
+      const hideSecretsEnabled = access.website.hideSecrets !== false;
+      const sanitizedSnapshot = hideSecretsEnabled
+        ? snapshot
+            .filter((f) => !isSensitiveSecretFilePath(f.path))
+            .map((f) => {
+              if (isDataUrlPayload(f.content) || isKnownBinaryExtension(f.name)) return f;
+              const { redactedContent } = redactSecretsInText(f.content, f.path);
+              return {
+                ...f,
+                content: redactedContent,
+                sizeBytes: Buffer.byteLength(redactedContent, 'utf8'),
+              };
+            })
+        : snapshot;
+
+      const existingBeforeRollback = await db
+        .select({ path: websiteFiles.path })
+        .from(websiteFiles)
+        .where(and(eq(websiteFiles.websiteId, access.website.id), eq(websiteFiles.isDirectory, false)));
+
       // Remove existing non-directory files and restore snapshot cleanly
       await db
         .delete(websiteFiles)
         .where(and(eq(websiteFiles.websiteId, access.website.id), eq(websiteFiles.isDirectory, false)));
 
-      for (const file of snapshot) {
+      for (const file of sanitizedSnapshot) {
         await db.insert(websiteFiles).values({
           websiteId: access.website.id,
           path: file.path,
@@ -3928,19 +6396,40 @@ app.post(
         });
       }
 
-      const hostedUrl = `${getBaseUrl(req)}/sites/${access.website.id}/`;
       const shortSha = (targetDep.commitSha || targetDep.id).slice(0, 7);
+      const restoredPathSet = new Set(sanitizedSnapshot.map((f) => f.path));
+      const deletedAfterRollback = existingBeforeRollback
+        .filter((f) => !restoredPathSet.has(f.path))
+        .map((f) => ({ pathOrPrefix: f.path, isDirectoryPrefix: false }));
+      const sourceSync = await syncWebsiteChangesToSource({
+        organizationId: req.auth!.organization.id,
+        websiteId: access.website.id,
+        actorProfileId: req.auth!.profile.id,
+        commitMessage: `Rollback ${access.website.name} to snapshot ${shortSha} via WebManager Pro`,
+        upserts: sanitizedSnapshot.map((f) => ({ path: f.path, name: f.name, content: f.content })),
+        deletes: deletedAfterRollback,
+        hideSecretsOverride: hideSecretsEnabled,
+      });
+
+      const shortSlug = await getUniqueWebsiteShortSlug(access.website);
+      const isExternalVercel =
+        access.website.hostingProvider === 'vercel' &&
+        Boolean(access.website.liveUrl) &&
+        !access.website.liveUrl!.includes('/s/');
+      const hostedUrl = isExternalVercel
+        ? access.website.liveUrl!
+        : `${getBaseUrl(req)}/s/${shortSlug}/`;
       const [rollbackDep] = await db
         .insert(deployments)
         .values({
           websiteId: access.website.id,
           triggeredByProfileId: req.auth!.profile.id,
-          provider: 'managed_hosting',
+          provider: isExternalVercel ? 'vercel' : 'managed_hosting',
           status: 'published',
           commitSha: targetDep.commitSha,
           liveUrl: hostedUrl,
-          logOutput: `Rolled back ${snapshot.length} file(s) to snapshot ${shortSha}.\nRestored live snapshot at ${hostedUrl}\n`,
-          snapshotFilesJson: snapshot,
+          logOutput: `Rolled back ${sanitizedSnapshot.length} file(s) to snapshot ${shortSha}.\nRestored live snapshot at ${hostedUrl}\n${sourceSync.attempted ? `${sourceSync.message}\n` : ''}`,
+          snapshotFilesJson: sanitizedSnapshot,
           completedAt: new Date(),
         })
         .returning();
@@ -3963,7 +6452,11 @@ app.post(
         action: 'deployment.rollback',
         entityType: 'deployment',
         entityId: rollbackDep.id,
-        details: { restoredFromDeploymentId: targetDep.id, fileCount: snapshot.length },
+        details: {
+          restoredFromDeploymentId: targetDep.id,
+          fileCount: snapshot.length,
+          sourceSyncStatus: sourceSync.status,
+        },
       });
 
       return res.json({
@@ -3973,6 +6466,7 @@ app.post(
           hasSnapshot: true,
           snapshotFileCount: snapshot.length,
         },
+        sourceSync,
       });
     } catch (error) {
       console.error('Error rolling back deployment:', error);
@@ -3983,6 +6477,7 @@ app.post(
 
 app.post(
   '/api/websites/:id/verify-domain',
+  sensitiveActionRateLimitMiddleware,
   requireAuth,
   requireOrgRole(['super_admin', 'agency_admin', 'staff']),
   async (req: AuthRequest, res) => {
@@ -3990,79 +6485,138 @@ app.post(
       const access = await verifyWebsiteAccess(req.auth!, String(req.params.id));
       if (!access) return res.status(404).json({ error: 'Website not found' });
 
-      const [config] = await db
-        .select()
-        .from(deploymentConfigs)
-        .where(eq(deploymentConfigs.websiteId, access.website.id));
+      const [[config], [repo]] = await Promise.all([
+        db
+          .select()
+          .from(deploymentConfigs)
+          .where(eq(deploymentConfigs.websiteId, access.website.id)),
+        db
+          .select()
+          .from(websiteRepositories)
+          .where(eq(websiteRepositories.websiteId, access.website.id)),
+      ]);
 
-      const rawDomain = String(
+      const rawInput = String(
         req.body?.domain || config?.customDomain || access.website.domain || ''
-      )
-        .trim()
-        .toLowerCase()
-        .replace(/^https?:\/\//, '')
-        .split('/')[0];
+      );
+      const rawDomain = normalizeDomainHostname(rawInput);
 
-      if (!/^(?:[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?\.)+[a-z]{2,}$/.test(rawDomain)) {
-        return res.status(400).json({ error: 'Enter a valid domain name (for example, pestokil.co.ke).' });
+      if (!rawDomain) {
+        return res
+          .status(400)
+          .json({ error: 'Enter a valid domain name (for example, pestokil.co.ke).' });
       }
 
-      const targetHost = new URL(getBaseUrl(req)).hostname;
-      let cnameRecords: string[] = [];
-      let aRecords: string[] = [];
-      try {
-        cnameRecords = await dns.resolveCname(rawDomain);
-      } catch {
-        cnameRecords = [];
-      }
-      try {
-        aRecords = await dns.resolve4(rawDomain);
-      } catch {
-        aRecords = [];
+      const extraTargets =
+        (config?.provider || access.website.hostingProvider) === 'github_pages' && repo?.repoOwner
+          ? [`${repo.repoOwner.toLowerCase()}.github.io`]
+          : [];
+
+      const snapshot = await verifyAndPersistWebsiteDomain({
+        websiteId: access.website.id,
+        domain: rawDomain,
+        provider: config?.provider || access.website.hostingProvider || 'managed_hosting',
+        branch: config?.branch || 'main',
+        targetHost: getTargetHostFromRequest(req),
+        extraTargets,
+      });
+
+      if (!snapshot) {
+        return res.status(400).json({ error: 'Enter a valid domain name.' });
       }
 
-      const pointsToTarget = cnameRecords.some((c) => c.toLowerCase().includes(targetHost.toLowerCase()));
-      const hasAnyDns = cnameRecords.length > 0 || aRecords.length > 0;
-      const statusSummary = pointsToTarget
-        ? `Verified: CNAME points to ${targetHost}`
-        : hasAnyDns
-        ? `DNS found (A: ${aRecords.join(', ') || 'none'}; CNAME: ${cnameRecords.join(', ') || 'none'}). Update CNAME to ${targetHost} when routing through WebManager Pro.`
-        : `No public A or CNAME records found yet for ${rawDomain}.`;
-
-      await db
-        .insert(deploymentConfigs)
-        .values({
-          websiteId: access.website.id,
-          provider: config?.provider || access.website.hostingProvider || 'managed_hosting',
-          branch: config?.branch || 'main',
-          customDomain: rawDomain,
-          domainVerified: pointsToTarget,
-          domainVerificationResult: statusSummary,
-          domainCheckedAt: new Date(),
-        })
-        .onConflictDoUpdate({
-          target: deploymentConfigs.websiteId,
-          set: {
-            customDomain: rawDomain,
-            domainVerified: pointsToTarget,
-            domainVerificationResult: statusSummary,
-            domainCheckedAt: new Date(),
-            updatedAt: new Date(),
-          },
-        });
+      if (!access.website.domain || req.body?.domain) {
+        await db
+          .update(websites)
+          .set({ domain: rawDomain, updatedAt: new Date() })
+          .where(eq(websites.id, access.website.id));
+      }
 
       return res.json({
-        verified: pointsToTarget,
-        hasDnsRecords: hasAnyDns,
-        hostname: rawDomain,
-        targetHost,
-        cnameRecords,
-        aRecords,
-        message: statusSummary,
+        verified: snapshot.verified,
+        hasDnsRecords: snapshot.cnameRecords.length > 0 || snapshot.aRecords.length > 0,
+        propagationStatus: snapshot.propagationStatus,
+        hostname: snapshot.hostname,
+        targetHost: snapshot.targetHost,
+        acceptedTargets: snapshot.acceptedTargets,
+        cnameRecords: snapshot.cnameRecords,
+        aRecords: snapshot.aRecords,
+        message: snapshot.message,
+        checkedAt: snapshot.checkedAt,
       });
     } catch (error) {
       console.error('Domain DNS verification failed:', error);
       return res.status(500).json({ error: 'DNS lookup failed' });
+    }
+  }
+);
+
+app.post(
+  '/api/websites/:id/dns-propagation',
+  sensitiveActionRateLimitMiddleware,
+  requireAuth,
+  requireOrgRole(['super_admin', 'agency_admin', 'staff']),
+  async (req: AuthRequest, res) => {
+    try {
+      const access = await verifyWebsiteAccess(req.auth!, String(req.params.id));
+      if (!access) return res.status(404).json({ error: 'Website not found' });
+
+      const [[config], [repo]] = await Promise.all([
+        db
+          .select()
+          .from(deploymentConfigs)
+          .where(eq(deploymentConfigs.websiteId, access.website.id)),
+        db
+          .select()
+          .from(websiteRepositories)
+          .where(eq(websiteRepositories.websiteId, access.website.id)),
+      ]);
+
+      const rawInput = String(
+        req.body?.domain || config?.customDomain || access.website.domain || ''
+      );
+      const rawDomain = normalizeDomainHostname(rawInput);
+
+      if (!rawDomain) {
+        return res
+          .status(400)
+          .json({ error: 'Enter a valid domain name (for example, pestokil.co.ke).' });
+      }
+
+      const extraTargets =
+        (config?.provider || access.website.hostingProvider) === 'github_pages' && repo?.repoOwner
+          ? [`${repo.repoOwner.toLowerCase()}.github.io`]
+          : [];
+
+      const snapshot = await verifyAndPersistGlobalWebsiteDomain({
+        websiteId: access.website.id,
+        domain: rawDomain,
+        provider: config?.provider || access.website.hostingProvider || 'managed_hosting',
+        branch: config?.branch || 'main',
+        targetHost: getTargetHostFromRequest(req),
+        extraTargets,
+      });
+
+      if (!snapshot) {
+        return res.status(400).json({ error: 'Enter a valid domain name.' });
+      }
+
+      return res.json({
+        verified: snapshot.verified,
+        hasDnsRecords: snapshot.cnameRecords.length > 0 || snapshot.aRecords.length > 0,
+        propagationStatus: snapshot.propagationStatus,
+        hostname: snapshot.hostname,
+        targetHost: snapshot.targetHost,
+        acceptedTargets: snapshot.acceptedTargets,
+        cnameRecords: snapshot.cnameRecords,
+        aRecords: snapshot.aRecords,
+        message: snapshot.message,
+        checkedAt: snapshot.checkedAt,
+        globalResolvers: snapshot.globalResolvers || [],
+      });
+    } catch (error) {
+      console.error('Global DNS propagation lookup failed:', error);
+      return res.status(500).json({ error: 'Global DNS lookup failed' });
     }
   }
 );
@@ -4120,14 +6674,31 @@ app.post(
   async (req: AuthRequest, res) => {
     try {
       const { email, fullName, role } = req.body ?? {};
+      const allowedInviteRoles = [
+        'agency_admin',
+        'developer',
+        'hosting_manager',
+        'billing_manager',
+        'support_staff',
+        'staff',
+      ];
       if (
         typeof fullName !== 'string' ||
         !fullName.trim() ||
         typeof email !== 'string' ||
         !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(email.trim()) ||
-        !['agency_admin', 'staff'].includes(role)
+        !allowedInviteRoles.includes(role)
       ) {
         return res.status(400).json({ error: 'Valid name, email, and staff role are required.' });
+      }
+
+      const seatQuota = await checkWorkspaceQuota(req.auth!.organization.id, 'staff');
+      if (!seatQuota.allowed) {
+        return res.status(402).json({
+          error: `Your ${seatQuota.planName} plan allows up to ${seatQuota.limit} team seats. Upgrade your plan to invite more members.`,
+          upgradeRequired: true,
+          ...seatQuota,
+        });
       }
 
       const token = generateInviteToken();
@@ -4193,6 +6764,9 @@ app.patch(
   async (req: AuthRequest, res) => {
     try {
       const memberId = String(req.params.memberId);
+      if (!isValidUuid(memberId)) {
+        return res.status(400).json({ error: 'Invalid staff member ID.' });
+      }
       const orgId = req.auth!.organization.id;
       const rows = await db
         .select()
@@ -4214,13 +6788,30 @@ app.patch(
       const nextStatus =
         typeof status === 'string' && ['active', 'suspended'].includes(status) ? status : target.status;
 
+      const ALLOWED_PERM_KEYS = [
+        'manageClients',
+        'manageWebsites',
+        'manageStaff',
+        'publishWebsites',
+        'manageBilling',
+      ] as const;
+      let nextPermissions = target.permissionsJson;
+      if (permissions && typeof permissions === 'object' && !Array.isArray(permissions)) {
+        const sanitizedPerms: Record<string, boolean> = {};
+        for (const key of ALLOWED_PERM_KEYS) {
+          if (typeof (permissions as Record<string, unknown>)[key] === 'boolean') {
+            sanitizedPerms[key] = Boolean((permissions as Record<string, unknown>)[key]);
+          }
+        }
+        nextPermissions = { ...(target.permissionsJson || {}), ...sanitizedPerms };
+      }
+
       const [updated] = await db
         .update(organizationMembers)
         .set({
           role: nextRole,
           status: nextStatus,
-          permissionsJson:
-            permissions && typeof permissions === 'object' ? permissions : target.permissionsJson,
+          permissionsJson: nextPermissions,
           updatedAt: new Date(),
         })
         .where(eq(organizationMembers.id, memberId))
@@ -4254,12 +6845,16 @@ app.delete(
   requireOrgRole(['super_admin', 'agency_admin']),
   async (req: AuthRequest, res) => {
     try {
+      const invitationId = String(req.params.id);
+      if (!isValidUuid(invitationId)) {
+        return res.status(400).json({ error: 'Invalid invitation ID.' });
+      }
       await db
         .update(invitations)
         .set({ status: 'revoked' })
         .where(
           and(
-            eq(invitations.id, String(req.params.id)),
+            eq(invitations.id, invitationId),
             eq(invitations.organizationId, req.auth!.organization.id)
           )
         );
@@ -4366,7 +6961,7 @@ app.get('/api/change-requests', requireAuth, async (req: AuthRequest, res) => {
         })
         .from(changeRequests)
         .innerJoin(websites, eq(changeRequests.websiteId, websites.id))
-        .innerJoin(clients, eq(changeRequests.clientId, clients.id))
+        .leftJoin(clients, eq(changeRequests.clientId, clients.id))
         .where(eq(websites.organizationId, organization.id))
         .orderBy(desc(changeRequests.createdAt));
 
@@ -4374,7 +6969,7 @@ app.get('/api/change-requests', requireAuth, async (req: AuthRequest, res) => {
         rows.map((r) => ({
           ...formatChangeRequestForClient(r.request),
           websiteName: r.websiteName,
-          clientBusiness: r.clientBusiness,
+          clientBusiness: r.clientBusiness || 'Agency Internal',
         }))
       );
     }
@@ -4418,7 +7013,7 @@ app.post(
   requireAuth,
   async (req: AuthRequest, res) => {
     try {
-      const { websiteId, title, description, priority, attachments } = req.body ?? {};
+      const { websiteId, title, description, priority, attachments, autoFix } = req.body ?? {};
       if (
         typeof websiteId !== 'string' ||
         typeof title !== 'string' ||
@@ -4432,8 +7027,11 @@ app.post(
       const access = await verifyWebsiteAccess(req.auth!, websiteId);
       if (!access) return res.status(403).json({ error: 'Website access denied.' });
 
-      const resolvedClientId = req.auth!.clientRecord?.id || access.website.clientId;
-      if (!resolvedClientId) {
+      const resolvedClientId = req.auth!.clientRecord?.id || access.website.clientId || null;
+      const isOrgAdminOrStaff = ['super_admin', 'agency_admin', 'staff'].includes(
+        req.auth!.membership.role
+      );
+      if (!resolvedClientId && !isOrgAdminOrStaff) {
         return res.status(400).json({
           error: 'This website must be assigned to a client before submitting change requests.',
         });
@@ -4480,6 +7078,55 @@ app.post(
         },
       });
 
+      if (autoFix === true) {
+        try {
+          const autoFixResult = await resolveChangeRequestAutomatically({
+            requestId: created.id,
+            organizationId: req.auth!.organization.id,
+            actorProfileId: req.auth!.profile.id,
+            publishAfterFix: true,
+          });
+          const [refreshed] = await db
+            .select()
+            .from(changeRequests)
+            .where(eq(changeRequests.id, created.id))
+            .limit(1);
+          return res.status(201).json({
+            ...formatChangeRequestForClient(refreshed || created),
+            autoFixResult,
+          });
+        } catch (autoErr) {
+          console.warn('Auto-fix during change-request submission failed:', autoErr);
+          const autoFixError =
+            autoErr instanceof Error
+              ? autoErr.message
+              : 'Automated fix encountered an unexpected error.';
+          await createNotification({
+            organizationId: req.auth!.organization.id,
+            clientId: resolvedClientId,
+            type: 'system',
+            severity: 'warning',
+            title: `Change Request: ${created.title}`,
+            message: `Saved for manual review on ${access.website.name} (auto-fix note: ${autoFixError}).`,
+            linkPath: '/dashboard/requests',
+          });
+          return res.status(201).json({
+            ...formatChangeRequestForClient(created),
+            autoFixError,
+          });
+        }
+      }
+
+      await createNotification({
+        organizationId: req.auth!.organization.id,
+        clientId: resolvedClientId,
+        type: 'system',
+        severity: safePriority === 'urgent' || safePriority === 'high' ? 'warning' : 'info',
+        title: `New change request: ${created.title}`,
+        message: `${req.auth!.profile.fullName} requested changes on ${access.website.name} (${safePriority} priority).`,
+        linkPath: '/dashboard/requests',
+      });
+
       return res.status(201).json(formatChangeRequestForClient(created));
     } catch (error) {
       console.error('Error submitting change request:', error);
@@ -4494,6 +7141,7 @@ app.get(
   async (req: AuthRequest, res) => {
     try {
       const requestId = String(req.params.id);
+      if (!isValidUuid(requestId)) return res.status(400).json({ error: 'Invalid change request ID.' });
       const attachmentId = String(req.params.attachmentId);
 
       const rows = await db
@@ -4511,6 +7159,12 @@ app.get(
         Boolean(req.auth!.clientRecord) &&
         req.auth!.clientRecord!.id === rows[0].request.clientId;
       if (!access && !isOwnClient) {
+        await recordUnauthorizedAccess({
+          req,
+          organizationId: req.auth!.organization.id,
+          actorProfileId: req.auth!.profile.id,
+          reason: 'Attempted unauthorized access to change request attachment.',
+        });
         return res.status(403).json({ error: 'Access denied' });
       }
 
@@ -4550,6 +7204,7 @@ app.patch(
   async (req: AuthRequest, res) => {
     try {
       const requestId = String(req.params.id);
+      if (!isValidUuid(requestId)) return res.status(400).json({ error: 'Invalid change request ID.' });
       const rows = await db
         .select({ request: changeRequests, orgId: websites.organizationId, websiteName: websites.name })
         .from(changeRequests)
@@ -4571,13 +7226,27 @@ app.patch(
         .where(eq(changeRequests.id, requestId))
         .returning();
 
-      const [clientRow] = await db.select().from(clients).where(eq(clients.id, updated.clientId));
+      const [clientRow] = updated.clientId
+        ? await db.select().from(clients).where(eq(clients.id, updated.clientId))
+        : [undefined];
       if (clientRow && (status || adminResponse)) {
         await sendTransactionalEmail({
           to: clientRow.email,
           subject: `Update on your change request: ${updated.title}`,
           text: `Hello ${clientRow.fullName},\n\nYour request "${updated.title}" for ${rows[0].websiteName} is now "${updated.status}".\n${updated.adminResponse ? `\nAgency Note: ${updated.adminResponse}\n` : ''}`,
           html: `<div style="font-family:system-ui,sans-serif;max-width:560px;margin:0 auto;padding:24px;color:#0f172a"><h2>Change Request Updated</h2><p>Hello ${escapeHtml(clientRow.fullName)},</p><p>Your request <strong>${escapeHtml(updated.title)}</strong> for ${escapeHtml(rows[0].websiteName)} is now <strong>${escapeHtml(updated.status.replace('_', ' '))}</strong>.</p>${updated.adminResponse ? `<p style="background:#f8fafc;border:1px solid #e2e8f0;border-radius:8px;padding:12px">${escapeHtml(updated.adminResponse)}</p>` : ''}</div>`,
+        });
+      }
+
+      if (status || adminResponse) {
+        await createNotification({
+          organizationId: req.auth!.organization.id,
+          clientId: updated.clientId,
+          type: 'system',
+          severity: updated.status === 'resolved' ? 'success' : 'info',
+          title: `Request updated: ${updated.title}`,
+          message: `Status is now "${updated.status.replace('_', ' ')}" on ${rows[0].websiteName}.`,
+          linkPath: '/portal/requests',
         });
       }
 
@@ -4629,7 +7298,11 @@ app.get('/api/websites/:id/uptime', requireAuth, async (req: AuthRequest, res) =
   }
 });
 
-app.post('/api/websites/:id/uptime/check', requireAuth, async (req: AuthRequest, res) => {
+app.post(
+  '/api/websites/:id/uptime/check',
+  sensitiveActionRateLimitMiddleware,
+  requireAuth,
+  async (req: AuthRequest, res) => {
   try {
     const websiteId = String(req.params.id);
     const access = await verifyWebsiteAccess(req.auth!, websiteId);
@@ -4656,12 +7329,26 @@ app.post('/api/websites/:id/uptime/check', requireAuth, async (req: AuthRequest,
     return res.json(result);
   } catch (error) {
     const msg = error instanceof Error ? error.message : 'Uptime check failed.';
+    if (/Private or reserved IP|Local, internal|Blocked non-public IP|Credentials in URL/i.test(msg)) {
+      await recordSsrfAttempt({
+        req,
+        organizationId: req.auth!.organization.id,
+        actorProfileId: req.auth!.profile.id,
+        targetUrl: accessLabelFallback(req.params.id),
+        reason: msg,
+      });
+    }
     return res.status(400).json({ error: msg });
   }
 });
 
+function accessLabelFallback(id: unknown): string {
+  return typeof id === 'string' ? `website:${id}` : 'website:unknown';
+}
+
 app.post(
   '/api/admin/uptime/check-all',
+  sensitiveActionRateLimitMiddleware,
   requireAuth,
   requireOrgRole(['super_admin', 'agency_admin', 'staff']),
   async (req: AuthRequest, res) => {
@@ -4799,6 +7486,7 @@ app.post(
   async (req: AuthRequest, res) => {
     try {
       const clientId = String(req.params.id);
+      if (!isValidUuid(clientId)) return res.status(400).json({ error: 'Invalid client ID.' });
       const orgId = req.auth!.organization.id;
 
       const [clientRow] = await db
@@ -4812,6 +7500,9 @@ app.post(
       const {
         billingPeriod,
         description,
+        subtotalCents,
+        taxBasisPoints,
+        discountCents,
         amountCents,
         currency,
         dueDate,
@@ -4819,9 +7510,29 @@ app.post(
         sendEmail,
       } = req.body ?? {};
 
-      const parsedAmount = Number(amountCents);
-      if (!Number.isFinite(parsedAmount) || Math.round(parsedAmount) <= 0) {
-        return res.status(400).json({ error: 'Invoice amount must be greater than zero.' });
+      const safeSubtotal =
+        typeof subtotalCents === 'number' && Number.isFinite(subtotalCents) && subtotalCents > 0
+          ? Math.round(subtotalCents)
+          : Math.round(Number(amountCents));
+      const safeTaxBp =
+        typeof taxBasisPoints === 'number' && Number.isFinite(taxBasisPoints)
+          ? Math.max(0, Math.min(5000, Math.round(taxBasisPoints)))
+          : 0;
+      const safeDiscount =
+        typeof discountCents === 'number' && Number.isFinite(discountCents)
+          ? Math.max(0, Math.round(discountCents))
+          : 0;
+      const computedTaxCents = Math.round((Math.max(0, safeSubtotal - safeDiscount) * safeTaxBp) / 10000);
+      const computedTotal = Math.max(0, safeSubtotal - safeDiscount + computedTaxCents);
+
+      const parsedAmount =
+        typeof subtotalCents === 'number' ? computedTotal : Number(amountCents);
+      if (
+        !Number.isFinite(parsedAmount) ||
+        Math.round(parsedAmount) <= 0 ||
+        Math.round(parsedAmount) > 100_000_000_00
+      ) {
+        return res.status(400).json({ error: 'Invoice amount must be between 0.01 and 100,000,000.00.' });
       }
 
       const safePeriod =
@@ -4835,7 +7546,7 @@ app.post(
       const safeCurrency =
         typeof currency === 'string' && /^[A-Z]{3}$/i.test(currency.trim())
           ? currency.trim().toUpperCase()
-          : (clientRow.currency || 'USD').toUpperCase();
+          : (clientRow.currency || req.auth!.organization.currency || 'KES').toUpperCase();
 
       let parsedDueDate: Date | null = null;
       if (typeof dueDate === 'string' && dueDate.trim()) {
@@ -4859,10 +7570,16 @@ app.post(
           invoiceNumber,
           billingPeriod: safePeriod,
           description: safeDescription,
+          subtotalCents: Math.max(0, safeSubtotal),
+          taxBasisPoints: safeTaxBp,
+          taxCents: computedTaxCents,
+          discountCents: safeDiscount,
           amountCents: Math.round(parsedAmount),
+          amountPaidCents: 0,
           currency: safeCurrency,
           status: 'pending',
           dueDate: parsedDueDate,
+          paymentToken: crypto.randomBytes(16).toString('hex'),
           notes: typeof notes === 'string' && notes.trim() ? notes.trim().slice(0, 1000) : null,
           createdByProfileId: req.auth!.profile.id,
         })
@@ -4915,6 +7632,7 @@ app.patch(
   async (req: AuthRequest, res) => {
     try {
       const invoiceId = String(req.params.invoiceId);
+      if (!isValidUuid(invoiceId)) return res.status(400).json({ error: 'Invalid invoice ID.' });
       const orgId = req.auth!.organization.id;
 
       const [existing] = await db
@@ -4940,6 +7658,7 @@ app.patch(
         .update(invoices)
         .set({
           status: nextStatus,
+          amountPaidCents: nextStatus === 'paid' ? existing.amountCents : existing.amountPaidCents,
           paidAt: nextPaidAt,
           paymentMethod:
             typeof paymentMethod === 'string'
@@ -4966,6 +7685,10 @@ app.patch(
         },
       });
 
+      if (nextStatus === 'paid') {
+        await reactivateClientAfterPaymentIfClear(updated.clientId, orgId);
+      }
+
       return res.json(updated);
     } catch (error) {
       console.error('Error updating invoice:', error);
@@ -4981,6 +7704,7 @@ app.post(
   async (req: AuthRequest, res) => {
     try {
       const invoiceId = String(req.params.invoiceId);
+      if (!isValidUuid(invoiceId)) return res.status(400).json({ error: 'Invalid invoice ID.' });
       const orgId = req.auth!.organization.id;
 
       const rows = await db
@@ -5024,6 +7748,7 @@ app.get(
 
 app.post(
   '/api/email/test',
+  sensitiveActionRateLimitMiddleware,
   requireAuth,
   requireOrgRole(['super_admin', 'agency_admin']),
   async (req: AuthRequest, res) => {
@@ -5100,23 +7825,425 @@ app.get('/api/activity', requireAuth, async (req: AuthRequest, res) => {
 });
 
 // ============================================================================
+// SECURITY CENTER & BLOCK MANAGEMENT ROUTES (Admin Only)
+// ============================================================================
+
+app.get(
+  '/api/security/overview',
+  requireAuth,
+  requireOrgRole(['super_admin', 'agency_admin']),
+  async (req: AuthRequest, res) => {
+    try {
+      const orgId = req.auth!.organization.id;
+      const now = new Date();
+      const since24h = new Date(Date.now() - 24 * 60 * 60 * 1000);
+
+      const [blocks, events, orgMembers] = await Promise.all([
+        db
+          .select()
+          .from(securityBlocks)
+          .where(or(eq(securityBlocks.organizationId, orgId), isNull(securityBlocks.organizationId)))
+          .orderBy(desc(securityBlocks.updatedAt))
+          .limit(100),
+        db
+          .select({
+            event: securityEvents,
+            actorName: profiles.fullName,
+            actorEmail: profiles.email,
+          })
+          .from(securityEvents)
+          .leftJoin(profiles, eq(securityEvents.actorProfileId, profiles.id))
+          .where(or(eq(securityEvents.organizationId, orgId), isNull(securityEvents.organizationId)))
+          .orderBy(desc(securityEvents.createdAt))
+          .limit(100),
+        db
+          .select({
+            memberId: organizationMembers.id,
+            role: organizationMembers.role,
+            memberStatus: organizationMembers.status,
+            profileId: profiles.id,
+            fullName: profiles.fullName,
+            email: profiles.email,
+            profileStatus: profiles.status,
+            failedLoginAttempts: profiles.failedLoginAttempts,
+            lockedUntil: profiles.lockedUntil,
+            lastLoginAt: profiles.lastLoginAt,
+          })
+          .from(organizationMembers)
+          .innerJoin(profiles, eq(organizationMembers.profileId, profiles.id))
+          .where(eq(organizationMembers.organizationId, orgId))
+          .orderBy(desc(profiles.updatedAt)),
+      ]);
+
+      const activeBlocks = blocks.filter(
+        (b) => b.isActive && (!b.expiresAt || b.expiresAt.getTime() > now.getTime())
+      );
+
+      const events24h = events.filter((e) => e.event.createdAt >= since24h);
+      const blocked24hCount = events24h.filter((e) => e.event.actionTaken === 'blocked').length;
+      const highAlerts24hCount = events24h.filter(
+        (e) => e.event.severity === 'high' || e.event.severity === 'critical'
+      ).length;
+
+      const lockedProfiles = orgMembers.filter(
+        (m) =>
+          (m.lockedUntil && m.lockedUntil.getTime() > now.getTime()) ||
+          m.profileStatus === 'suspended' ||
+          m.memberStatus === 'suspended' ||
+          m.failedLoginAttempts > 0
+      );
+
+      return res.json({
+        metrics: {
+          activeBlocksCount: activeBlocks.length,
+          blocked24hCount,
+          highAlerts24hCount,
+          lockedAccountsCount: lockedProfiles.filter(
+            (m) =>
+              (m.lockedUntil && m.lockedUntil.getTime() > now.getTime()) ||
+              m.profileStatus === 'suspended' ||
+              m.memberStatus === 'suspended'
+          ).length,
+        },
+        blocks,
+        events: events.map((r) => ({
+          ...r.event,
+          actorName: r.actorName || null,
+          actorEmail: r.actorEmail || null,
+        })),
+        lockedProfiles,
+      });
+    } catch (error) {
+      console.error('Error loading security overview:', error);
+      return res.status(500).json({ error: 'Failed to load security overview.' });
+    }
+  }
+);
+
+app.post(
+  '/api/security/blocks',
+  requireAuth,
+  requireOrgRole(['super_admin', 'agency_admin']),
+  async (req: AuthRequest, res) => {
+    try {
+      const { blockType, targetValue, reason, durationMinutes, severity } = req.body ?? {};
+      if (!['ip', 'profile', 'email'].includes(blockType)) {
+        return res.status(400).json({ error: 'Block type must be ip, email, or profile.' });
+      }
+      if (typeof targetValue !== 'string' || !targetValue.trim()) {
+        return res.status(400).json({ error: 'Target IP, email, or account ID is required.' });
+      }
+      const trimmedTarget = targetValue.trim().toLowerCase();
+      if (blockType === 'email' && !/^[^\s@]+@[^\s@]+\.[^\s@]+$/.test(trimmedTarget)) {
+        return res.status(400).json({ error: 'Enter a valid email address to block.' });
+      }
+      if (blockType === 'profile' && !isValidUuid(trimmedTarget)) {
+        return res.status(400).json({ error: 'Enter a valid user account ID to block.' });
+      }
+      if (blockType === 'ip' && !/^[0-9a-fA-F:.]{3,64}$/.test(trimmedTarget)) {
+        return res.status(400).json({ error: 'Enter a valid IPv4 or IPv6 address to block.' });
+      }
+
+      const callerIp = getClientIp(req).toLowerCase();
+      if (
+        (blockType === 'profile' && trimmedTarget === req.auth!.profile.id.toLowerCase()) ||
+        (blockType === 'email' && trimmedTarget === req.auth!.profile.email.toLowerCase()) ||
+        (blockType === 'ip' && trimmedTarget === callerIp)
+      ) {
+        return res.status(400).json({ error: 'You cannot block your own active session, email, or IP address.' });
+      }
+
+      const cleanReason =
+        typeof reason === 'string' && reason.trim()
+          ? reason.trim().slice(0, 350)
+          : 'Manually blocked by agency administrator';
+      const parsedDuration =
+        durationMinutes === null || durationMinutes === undefined || durationMinutes === ''
+          ? null
+          : Number.isFinite(Number(durationMinutes)) && Number(durationMinutes) > 0
+          ? Math.min(Math.round(Number(durationMinutes)), 525_600)
+          : null;
+      const safeSeverity = ['low', 'medium', 'high', 'critical'].includes(severity) ? severity : 'high';
+
+      const block = await createOrExtendBlock({
+        organizationId: req.auth!.organization.id,
+        blockType,
+        targetValue: trimmedTarget,
+        reason: cleanReason,
+        severity: safeSeverity,
+        autoBlocked: false,
+        durationMinutes: parsedDuration,
+        createdByProfileId: req.auth!.profile.id,
+      });
+
+      await recordSecurityEvent({
+        organizationId: req.auth!.organization.id,
+        actorProfileId: req.auth!.profile.id,
+        ipAddress: getClientIp(req),
+        userAgent: req.headers['user-agent'] || null,
+        method: req.method,
+        path: req.originalUrl,
+        feature: 'security',
+        eventType: 'security.manual_block_created',
+        severity: safeSeverity,
+        actionTaken: 'blocked',
+        reason: `Manually blocked ${blockType} (${trimmedTarget}): ${cleanReason}`,
+        details: { blockId: block.id, durationMinutes: parsedDuration },
+      });
+
+      await logActivity({
+        organizationId: req.auth!.organization.id,
+        actorProfileId: req.auth!.profile.id,
+        action: 'security.block_created',
+        entityType: 'security_block',
+        entityId: block.id,
+        details: { blockType, targetValue: trimmedTarget, durationMinutes: parsedDuration },
+      });
+
+      return res.status(201).json(block);
+    } catch (error) {
+      console.error('Error creating security block:', error);
+      return res.status(500).json({ error: 'Failed to create security block.' });
+    }
+  }
+);
+
+app.delete(
+  '/api/security/blocks/:blockId',
+  requireAuth,
+  requireOrgRole(['super_admin', 'agency_admin']),
+  async (req: AuthRequest, res) => {
+    try {
+      const blockId = String(req.params.blockId);
+      if (!isValidUuid(blockId)) {
+        return res.status(400).json({ error: 'Invalid block ID.' });
+      }
+      const lifted = await liftSecurityBlock(blockId, req.auth!.organization.id);
+      if (!lifted) {
+        return res.status(404).json({ error: 'Security block not found.' });
+      }
+
+      await recordSecurityEvent({
+        organizationId: req.auth!.organization.id,
+        actorProfileId: req.auth!.profile.id,
+        ipAddress: getClientIp(req),
+        userAgent: req.headers['user-agent'] || null,
+        method: req.method,
+        path: req.originalUrl,
+        feature: 'security',
+        eventType: 'security.block_lifted',
+        severity: 'low',
+        actionTaken: 'logged',
+        reason: `Lifted security block ${blockId}.`,
+      });
+
+      await logActivity({
+        organizationId: req.auth!.organization.id,
+        actorProfileId: req.auth!.profile.id,
+        action: 'security.block_lifted',
+        entityType: 'security_block',
+        entityId: blockId,
+      });
+
+      return res.json({ ok: true });
+    } catch (error) {
+      console.error('Error lifting security block:', error);
+      return res.status(500).json({ error: 'Failed to lift security block.' });
+    }
+  }
+);
+
+app.post(
+  '/api/security/profiles/:profileId/unlock',
+  requireAuth,
+  requireOrgRole(['super_admin', 'agency_admin']),
+  async (req: AuthRequest, res) => {
+    try {
+      const targetProfileId = String(req.params.profileId);
+      if (!isValidUuid(targetProfileId)) {
+        return res.status(400).json({ error: 'Invalid profile ID.' });
+      }
+      const orgId = req.auth!.organization.id;
+      const [member] = await db
+        .select()
+        .from(organizationMembers)
+        .where(
+          and(
+            eq(organizationMembers.organizationId, orgId),
+            eq(organizationMembers.profileId, targetProfileId)
+          )
+        );
+      if (!member) {
+        return res.status(404).json({ error: 'Account not found in your organization.' });
+      }
+
+      await db
+        .update(profiles)
+        .set({ failedLoginAttempts: 0, lockedUntil: null, updatedAt: new Date() })
+        .where(eq(profiles.id, targetProfileId));
+
+      await recordSecurityEvent({
+        organizationId: orgId,
+        actorProfileId: req.auth!.profile.id,
+        ipAddress: getClientIp(req),
+        userAgent: req.headers['user-agent'] || null,
+        method: req.method,
+        path: req.originalUrl,
+        feature: 'security',
+        eventType: 'security.account_unlocked',
+        severity: 'low',
+        actionTaken: 'logged',
+        reason: `Cleared login lockout for profile ${targetProfileId}.`,
+      });
+
+      return res.json({ ok: true });
+    } catch (error) {
+      console.error('Error unlocking account:', error);
+      return res.status(500).json({ error: 'Failed to unlock account.' });
+    }
+  }
+);
+
+app.post(
+  '/api/security/profiles/:profileId/revoke-sessions',
+  requireAuth,
+  requireOrgRole(['super_admin', 'agency_admin']),
+  async (req: AuthRequest, res) => {
+    try {
+      const targetProfileId = String(req.params.profileId);
+      if (!isValidUuid(targetProfileId)) {
+        return res.status(400).json({ error: 'Invalid profile ID.' });
+      }
+      const orgId = req.auth!.organization.id;
+      const [member] = await db
+        .select()
+        .from(organizationMembers)
+        .where(
+          and(
+            eq(organizationMembers.organizationId, orgId),
+            eq(organizationMembers.profileId, targetProfileId)
+          )
+        );
+      if (!member) {
+        return res.status(404).json({ error: 'Account not found in your organization.' });
+      }
+      if (member.role === 'super_admin' && req.auth!.membership.role !== 'super_admin') {
+        return res.status(403).json({ error: 'Only a Super Administrator can revoke sessions for another Super Administrator.' });
+      }
+
+      await db
+        .update(profiles)
+        .set({ tokenValidAfter: new Date(), updatedAt: new Date() })
+        .where(eq(profiles.id, targetProfileId));
+
+      await recordSecurityEvent({
+        organizationId: orgId,
+        actorProfileId: req.auth!.profile.id,
+        ipAddress: getClientIp(req),
+        userAgent: req.headers['user-agent'] || null,
+        method: req.method,
+        path: req.originalUrl,
+        feature: 'security',
+        eventType: 'security.sessions_revoked',
+        severity: 'medium',
+        actionTaken: 'logged',
+        reason: `Revoked active sessions for profile ${targetProfileId}.`,
+      });
+
+      await logActivity({
+        organizationId: orgId,
+        actorProfileId: req.auth!.profile.id,
+        action: 'security.sessions_revoked',
+        entityType: 'profile',
+        entityId: targetProfileId,
+      });
+
+      return res.json({ ok: true });
+    } catch (error) {
+      console.error('Error revoking sessions:', error);
+      return res.status(500).json({ error: 'Failed to revoke sessions.' });
+    }
+  }
+);
+
+// ============================================================================
 // PUBLIC SANDBOXED HOSTED SITES (/sites/:websiteId/*)
 // Registered before Vite middleware / SPA fallback so published snapshots resolve directly.
 // ============================================================================
 
 const UUID_REGEX = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/i;
+const SHORT_HEX_PREFIX_REGEX = /^[0-9a-f]{6,12}$/i;
 
-function applyHostedSiteSecurityHeaders(res: express.Response) {
-  // Strict sandbox without allow-same-origin isolates third-party client HTML/JS
-  // into an opaque origin so it cannot access WebManager Pro auth state or APIs.
-  res.setHeader('Content-Security-Policy', 'sandbox allow-scripts allow-forms allow-popups');
+function toWebsiteSlugBase(name: string): string {
+  const slug = name
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 48);
+  return slug || 'site';
+}
+
+async function getUniqueWebsiteShortSlug(site: { id: string; name: string }): Promise<string> {
+  const base = toWebsiteSlugBase(site.name);
+  const allSites = await db.select({ id: websites.id, name: websites.name }).from(websites);
+  const collisions = allSites.filter((w) => w.id !== site.id && toWebsiteSlugBase(w.name) === base);
+  if (collisions.length === 0) return base;
+  return `${base}-${site.id.slice(0, 4).toLowerCase()}`;
+}
+
+async function resolveWebsiteIdFromKey(rawKey: string): Promise<{ websiteId: string; mountPrefix: string } | null> {
+  const key = decodeURIComponent(rawKey || '').trim().toLowerCase().replace(/^\/+|\/+$/g, '');
+  if (!key) return null;
+  if (UUID_REGEX.test(key)) {
+    return { websiteId: key, mountPrefix: `/s/${key}` };
+  }
+  const allSites = await db.select({ id: websites.id, name: websites.name }).from(websites);
+  for (const site of allSites) {
+    const base = toWebsiteSlugBase(site.name);
+    const disambiguated = `${base}-${site.id.slice(0, 4).toLowerCase()}`;
+    if (key === disambiguated) {
+      return { websiteId: site.id, mountPrefix: `/s/${key}` };
+    }
+  }
+  const baseMatches = allSites.filter((site) => toWebsiteSlugBase(site.name) === key);
+  if (baseMatches.length >= 1) {
+    return { websiteId: baseMatches[0].id, mountPrefix: `/s/${key}` };
+  }
+  if (SHORT_HEX_PREFIX_REGEX.test(key)) {
+    const prefixMatches = allSites.filter((site) => site.id.toLowerCase().startsWith(key));
+    if (prefixMatches.length === 1) {
+      return { websiteId: prefixMatches[0].id, mountPrefix: `/s/${key}` };
+    }
+  }
+  return null;
+}
+
+function getConfiguredHostingRootDomain(): string | null {
+  const raw = (process.env.HOSTING_ROOT_DOMAIN || '')
+    .trim()
+    .toLowerCase()
+    .replace(/^https?:\/\//, '')
+    .replace(/^\*\./, '')
+    .replace(/^\.+|\.+$/g, '')
+    .split('/')[0]
+    .split(':')[0];
+  return raw && raw.includes('.') ? raw : null;
+}
+
+function applyHostedSiteSecurityHeaders(res: express.Response, isDedicatedOrigin = false) {
+  if (!isDedicatedOrigin) {
+    // Strict sandbox without allow-same-origin isolates third-party client HTML/JS
+    // on shared /s/ or /sites/ origins so it cannot access WebManager Pro auth state or APIs.
+    res.setHeader('Content-Security-Policy', 'sandbox allow-scripts allow-forms allow-popups');
+  }
   res.setHeader('X-Content-Type-Options', 'nosniff');
+  res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
   res.setHeader('Access-Control-Allow-Origin', '*');
   res.setHeader('Cache-Control', 'no-cache');
 }
 
-function sendHostedNotFound(res: express.Response, message: string) {
-  applyHostedSiteSecurityHeaders(res);
+function sendHostedNotFound(res: express.Response, message: string, isDedicatedOrigin = false) {
+  applyHostedSiteSecurityHeaders(res, isDedicatedOrigin);
   return res
     .status(404)
     .type('text/html; charset=utf-8')
@@ -5129,41 +8256,174 @@ function sendHostedNotFound(res: express.Response, message: string) {
     );
 }
 
+function escapeHostedHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
+function detectUnbuiltSourceEntry(html: string): string | null {
+  const match = html.match(
+    /<script\b[^>]*src=["']((?!https?:\/\/|\/\/|data:|blob:)[^"']+\.(?:tsx|jsx|ts)(?:[?#][^"']*)?)["'][^>]*>/i
+  );
+  return match?.[1] || null;
+}
+
+function rewriteHostedRootRelativePath(rawPath: string, mountPrefix: string): string {
+  if (!mountPrefix) return rawPath;
+  if (!rawPath.startsWith('/') || rawPath.startsWith('//')) return rawPath;
+  if (rawPath.startsWith(`${mountPrefix}/`) || rawPath === mountPrefix) return rawPath;
+  if (rawPath.startsWith('/api/')) return rawPath;
+  return `${mountPrefix}${rawPath}`;
+}
+
+function rewriteHostedCssUrls(css: string, mountPrefix: string): string {
+  return css.replace(/url\(\s*(['"]?)(\/(?!\/)[^)'"]+)\1\s*\)/gi, (_full, quote: string, relPath: string) => {
+    const rewritten = rewriteHostedRootRelativePath(relPath, mountPrefix);
+    return `url(${quote}${rewritten}${quote})`;
+  });
+}
+
+function rewriteHostedHtmlPaths(html: string, mountPrefix: string): string {
+  let out = html.replace(
+    /(\s(?:src|href|poster|action)=)(["'])(\/(?!\/)[^"']*)\2/gi,
+    (_full, prefix: string, quote: string, relPath: string) => {
+      return `${prefix}${quote}${rewriteHostedRootRelativePath(relPath, mountPrefix)}${quote}`;
+    }
+  );
+  out = out.replace(/(\ssrcset=)(["'])([^"']+)\2/gi, (_full, prefix: string, quote: string, val: string) => {
+    const rewritten = val
+      .split(',')
+      .map((part) => {
+        const trimmed = part.trim();
+        if (!trimmed) return trimmed;
+        const tokens = trimmed.split(/\s+/);
+        tokens[0] = rewriteHostedRootRelativePath(tokens[0], mountPrefix);
+        return tokens.join(' ');
+      })
+      .join(', ');
+    return `${prefix}${quote}${rewritten}${quote}`;
+  });
+  return rewriteHostedCssUrls(out, mountPrefix);
+}
+
 async function handleServeHostedSite(
   res: express.Response,
   websiteId: string,
-  rawWildcard: string
+  rawWildcard: string,
+  mountPrefix = `/sites/${websiteId}`,
+  isDedicatedOrigin = false
 ) {
   try {
     if (!UUID_REGEX.test(websiteId)) {
-      return sendHostedNotFound(res, 'This hosted website address is invalid.');
+      return sendHostedNotFound(res, 'This hosted website address is invalid.', isDedicatedOrigin);
     }
 
-    const [site] = await db
-      .select({ id: websites.id, status: websites.status })
+    const [siteRow] = await db
+      .select({
+        id: websites.id,
+        name: websites.name,
+        status: websites.status,
+        hideSecrets: websites.hideSecrets,
+        isQuarantined: websites.isQuarantined,
+        quarantineReason: websites.quarantineReason,
+        guardianEnabled: websites.guardianEnabled,
+        autoRestoreEnabled: websites.autoRestoreEnabled,
+        lastPublishedAt: websites.lastPublishedAt,
+        orgStatus: organizations.status,
+        clientStatus: clients.status,
+      })
       .from(websites)
+      .innerJoin(organizations, eq(websites.organizationId, organizations.id))
+      .leftJoin(clients, eq(websites.clientId, clients.id))
       .where(eq(websites.id, websiteId));
 
-    if (!site) {
-      return sendHostedNotFound(res, 'No website was found at this address.');
+    if (!siteRow) {
+      return sendHostedNotFound(res, 'No website was found at this address.', isDedicatedOrigin);
     }
-    if (site.status === 'archived') {
-      return sendHostedNotFound(res, 'This website is currently archived and offline.');
+    if (siteRow.isQuarantined) {
+      applyHostedSiteSecurityHeaders(res, isDedicatedOrigin);
+      return res
+        .status(503)
+        .type('text/html; charset=utf-8')
+        .send(
+          `<!doctype html><html lang="en"><head><meta charset="utf-8" /><title>Website Quarantined</title>` +
+            `<style>body{font-family:system-ui,sans-serif;background:#f8fafc;color:#0f172a;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px}` +
+            `.card{max-width:480px;background:#fff;border:1px solid #fecaca;border-radius:12px;padding:32px}` +
+            `h1{font-size:20px;margin:0 0 8px;color:#991b1b}p{font-size:14px;color:#475569;margin:0;line-height:1.5}</style></head>` +
+            `<body><div class="card"><h1>Site Temporarily Quarantined</h1><p>${escapeHostedHtml(siteRow.quarantineReason || 'This website was automatically quarantined by Site Guardian to protect visitors from detected unsafe content.')}</p></div></body></html>`
+        );
     }
+    if (siteRow.status === 'archived') {
+      return sendHostedNotFound(res, 'This website is currently archived and offline.', isDedicatedOrigin);
+    }
+    if (siteRow.status === 'suspended') {
+      applyHostedSiteSecurityHeaders(res, isDedicatedOrigin);
+      return res
+        .status(503)
+        .type('text/html; charset=utf-8')
+        .send(
+          `<!doctype html><html lang="en"><head><meta charset="utf-8" /><title>Website Suspended</title>` +
+            `<style>body{font-family:system-ui,sans-serif;background:#f8fafc;color:#0f172a;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px}` +
+            `.card{max-width:460px;background:#fff;border:1px solid #fecaca;border-radius:12px;padding:32px}` +
+            `h1{font-size:20px;margin:0 0 8px;color:#991b1b}p{font-size:14px;color:#475569;margin:0;line-height:1.5}</style></head>` +
+            `<body><div class="card"><h1>Website Suspended</h1><p>This website has been suspended by the workspace administrator or platform security team. Contact your site administrator for assistance.</p></div></body></html>`
+        );
+    }
+    if (siteRow.orgStatus === 'suspended') {
+      applyHostedSiteSecurityHeaders(res, isDedicatedOrigin);
+      return res
+        .status(503)
+        .type('text/html; charset=utf-8')
+        .send(
+          `<!doctype html><html lang="en"><head><meta charset="utf-8" /><title>Service Temporarily Paused</title>` +
+            `<style>body{font-family:system-ui,sans-serif;background:#f8fafc;color:#0f172a;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px}` +
+            `.card{max-width:460px;background:#fff;border:1px solid #fecaca;border-radius:12px;padding:32px}` +
+            `h1{font-size:20px;margin:0 0 8px;color:#991b1b}p{font-size:14px;color:#475569;margin:0;line-height:1.5}</style></head>` +
+            `<body><div class="card"><h1>Service Temporarily Paused</h1><p>This website is temporarily offline because the agency workspace subscription is suspended pending payment renewal.</p></div></body></html>`
+        );
+    }
+    if (siteRow.clientStatus === 'suspended') {
+      applyHostedSiteSecurityHeaders(res, isDedicatedOrigin);
+      return res
+        .status(503)
+        .type('text/html; charset=utf-8')
+        .send(
+          `<!doctype html><html lang="en"><head><meta charset="utf-8" /><title>Account Suspended — Payment Required</title>` +
+            `<style>body{font-family:system-ui,sans-serif;background:#f8fafc;color:#0f172a;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px}` +
+            `.card{max-width:460px;background:#fff;border:1px solid #fecaca;border-radius:12px;padding:32px}` +
+            `h1{font-size:20px;margin:0 0 8px;color:#991b1b}p{font-size:14px;color:#475569;margin:0;line-height:1.5}</style></head>` +
+            `<body><div class="card"><h1>Service Temporarily Paused</h1><p>This website is paused due to an overdue invoice. Once the open balance is paid via Paystack in the client portal, service resumes automatically.</p></div></body></html>`
+        );
+    }
+    const site = siteRow;
 
     const trimmed = decodeURIComponent(rawWildcard || '').trim();
     let candidatePaths: string[] = [];
+    let normalizedSubpath = '';
     if (!trimmed || trimmed === '/') {
       candidatePaths = ['index.html'];
     } else {
       const normalized = normalizeWebsitePath(trimmed);
       if (!normalized) {
-        return sendHostedNotFound(res, 'The requested file path is invalid.');
+        return sendHostedNotFound(res, 'The requested file path is invalid.', isDedicatedOrigin);
       }
+      normalizedSubpath = normalized;
       candidatePaths = [normalized, `${normalized}/index.html`];
     }
 
-    const matches = await db
+    if (site.hideSecrets !== false && candidatePaths.some((p) => isSensitiveSecretFilePath(p))) {
+      return sendHostedNotFound(
+        res,
+        'This resource contains protected configuration and is hidden from public access.',
+        isDedicatedOrigin
+      );
+    }
+
+    let matches = await db
       .select({
         path: websiteFiles.path,
         mimeType: websiteFiles.mimeType,
@@ -5179,18 +8439,70 @@ async function handleServeHostedSite(
         )
       );
 
-    const matched =
+    let matched =
       matches.find((m) => m.path === candidatePaths[0]) ||
       (candidatePaths[1] ? matches.find((m) => m.path === candidatePaths[1]) : undefined);
 
+    // Self-Healing Circuit: if published files were broken/wiped or injected, restore normal state on the spot
+    const isBrokenServe =
+      Boolean(site.lastPublishedAt) &&
+      (!matched ||
+        matched.publishedContent === null ||
+        (matched.path.toLowerCase() === 'index.html' && matched.publishedContent.trim().length < 15) ||
+        scanSingleFileForMalware(matched.path, matched.publishedContent).blocked);
+
+    if (
+      isBrokenServe &&
+      site.guardianEnabled !== false &&
+      site.autoRestoreEnabled !== false
+    ) {
+      const reason = !matched || matched.publishedContent === null
+        ? `Published resource "${candidatePaths[0]}" was missing or wiped`
+        : `Published file "${matched.path}" failed live integrity verification`;
+      const healed = await healHostedSiteBeforeServe(websiteId, reason).catch(() => false);
+      if (healed) {
+        matches = await db
+          .select({
+            path: websiteFiles.path,
+            mimeType: websiteFiles.mimeType,
+            publishedContent: websiteFiles.publishedContent,
+          })
+          .from(websiteFiles)
+          .where(
+            and(
+              eq(websiteFiles.websiteId, websiteId),
+              eq(websiteFiles.isDirectory, false),
+              eq(websiteFiles.isPublished, true),
+              inArray(websiteFiles.path, candidatePaths)
+            )
+          );
+        matched =
+          matches.find((m) => m.path === candidatePaths[0]) ||
+          (candidatePaths[1] ? matches.find((m) => m.path === candidatePaths[1]) : undefined);
+      }
+    }
+
     if (!matched || matched.publishedContent === null) {
+      const hint =
+        candidatePaths[0] === 'index.html'
+          ? `Website "${site.name}" has not been published to Built-In Hosting yet. Open its workspace → Publishing → choose WebManager Hosted → click Publish Now.`
+          : 'This page has not been published yet, or the requested file does not exist in the latest snapshot.';
+      return sendHostedNotFound(res, hint, isDedicatedOrigin);
+    }
+
+    if (candidatePaths[1] && matched.path === candidatePaths[1] && !trimmed.endsWith('/')) {
+      return res.redirect(302, `${mountPrefix}/${normalizedSubpath}/`);
+    }
+
+    if (site.hideSecrets !== false && isSensitiveSecretFilePath(matched.path)) {
       return sendHostedNotFound(
         res,
-        'This page has not been published yet, or the requested file does not exist in the latest snapshot.'
+        'This resource contains protected configuration and is hidden from public access.',
+        isDedicatedOrigin
       );
     }
 
-    applyHostedSiteSecurityHeaders(res);
+    applyHostedSiteSecurityHeaders(res, isDedicatedOrigin);
 
     // Never execute server-side scripts (.php, .py, .sh, .rb, etc.); serve safely as plain text.
     const lowerPath = matched.path.toLowerCase();
@@ -5203,6 +8515,37 @@ async function handleServeHostedSite(
         return res.status(200).send(binaryBuf);
       }
     }
+
+    let bodyToSend =
+      site.hideSecrets !== false
+        ? redactSecretsInText(matched.publishedContent, matched.path).redactedContent
+        : matched.publishedContent;
+
+    if (contentType.startsWith('text/html')) {
+      const unbuiltEntry = detectUnbuiltSourceEntry(bodyToSend);
+      if (unbuiltEntry) {
+        return res
+          .status(200)
+          .type('text/html; charset=utf-8')
+          .send(
+            `<!doctype html><html lang="en"><head><meta charset="utf-8" /><meta name="viewport" content="width=device-width,initial-scale=1" />` +
+              `<title>${escapeHostedHtml(site.name)} — Build Output Required</title>` +
+              `<style>body{font-family:system-ui,-apple-system,sans-serif;background:#f8fafc;color:#0f172a;display:flex;align-items:center;justify-content:center;min-height:100vh;margin:0;padding:24px}` +
+              `.card{max-width:520px;background:#fff;border:1px solid #e2e8f0;border-radius:14px;padding:28px;box-shadow:0 1px 3px rgba(15,23,42,.05)}` +
+              `.badge{display:inline-block;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.05em;color:#b45309;background:#fef3c7;border:1px solid #fde68a;border-radius:999px;padding:3px 10px;margin-bottom:12px}` +
+              `h1{font-size:19px;margin:0 0 10px}p{font-size:14px;color:#475569;margin:0 0 12px;line-height:1.55}` +
+              `code{font-family:ui-monospace,monospace;font-size:12px;background:#f1f5f9;padding:2px 6px;border-radius:4px;color:#0f172a}</style></head>` +
+              `<body><div class="card"><span class="badge">Uncompiled Source Repository</span>` +
+              `<h1>Build Output Required for Static Hosting</h1>` +
+              `<p><strong>${escapeHostedHtml(site.name)}</strong> references an uncompiled module entry (<code>${escapeHostedHtml(unbuiltEntry)}</code>). Web browsers cannot run raw TypeScript or JSX files directly without a build step.</p>` +
+              `<p>Upload the compiled static output (e.g. from your <code>dist/</code> folder) or static HTML, CSS, and JavaScript files in the workspace and publish again.</p></div></body></html>`
+          );
+      }
+      bodyToSend = rewriteHostedHtmlPaths(bodyToSend, mountPrefix);
+    } else if (contentType.startsWith('text/css')) {
+      bodyToSend = rewriteHostedCssUrls(bodyToSend, mountPrefix);
+    }
+
     if (
       contentType.startsWith('text/') ||
       contentType === 'application/javascript' ||
@@ -5213,7 +8556,7 @@ async function handleServeHostedSite(
       contentType = `${contentType}; charset=utf-8`;
     }
 
-    return res.status(200).type(contentType).send(matched.publishedContent);
+    return res.status(200).type(contentType).send(bodyToSend);
   } catch (error) {
     console.error('Error serving hosted site asset:', error);
     return sendHostedNotFound(res, 'Unable to load the published snapshot.');
@@ -5230,13 +8573,125 @@ app.get('/sites/:websiteId', (req, res) => {
     const suffix = queryIdx >= 0 ? req.originalUrl.slice(queryIdx) : '';
     return res.redirect(302, `/sites/${websiteId}/${suffix}`);
   }
-  return handleServeHostedSite(res, websiteId, '');
+  return handleServeHostedSite(res, websiteId, '', `/sites/${websiteId}`);
 });
 
 app.get('/sites/:websiteId/*', (req, res) => {
   const websiteId = String(req.params.websiteId || '');
   const rawWildcard = String((req.params as Record<string, string>)[0] || '');
-  return handleServeHostedSite(res, websiteId, rawWildcard);
+  return handleServeHostedSite(res, websiteId, rawWildcard, `/sites/${websiteId}`);
+});
+
+app.get('/s/:siteKey', async (req, res) => {
+  const resolved = await resolveWebsiteIdFromKey(String(req.params.siteKey || ''));
+  if (!resolved) {
+    return sendHostedNotFound(res, 'No hosted website matched this short link.');
+  }
+  if (!req.path.endsWith('/')) {
+    const queryIdx = req.originalUrl.indexOf('?');
+    const suffix = queryIdx >= 0 ? req.originalUrl.slice(queryIdx) : '';
+    return res.redirect(302, `${resolved.mountPrefix}/${suffix}`);
+  }
+  return handleServeHostedSite(res, resolved.websiteId, '', resolved.mountPrefix);
+});
+
+app.get('/s/:siteKey/*', async (req, res) => {
+  const resolved = await resolveWebsiteIdFromKey(String(req.params.siteKey || ''));
+  if (!resolved) {
+    return sendHostedNotFound(res, 'No hosted website matched this short link.');
+  }
+  const rawWildcard = String((req.params as Record<string, string>)[0] || '');
+  return handleServeHostedSite(res, resolved.websiteId, rawWildcard, resolved.mountPrefix);
+});
+
+// Register Stage 1 Multi-Tenant SaaS, Payment & Platform Super Admin Routes
+registerSaasRoutes(app);
+// Register Stage 2-4 Operations, Hosting, Servers, Domains, Deployments, Backups, Tickets, Notifications & Reports Routes
+registerOperationsRoutes(app);
+// Register Website External Database Connection Routes (Supabase, Firebase, Postgres, MySQL, MongoDB, Turso, Redis)
+registerDatabaseConnectionRoutes(app);
+
+function isPlatformAppHost(hostname: string): boolean {
+  if (!hostname) return true;
+  if (
+    hostname === 'localhost' ||
+    hostname === '127.0.0.1' ||
+    hostname === '0.0.0.0' ||
+    hostname.endsWith('.run.app') ||
+    hostname.endsWith('.web.app') ||
+    hostname.endsWith('.firebaseapp.com') ||
+    hostname.endsWith('.googleusercontent.com') ||
+    hostname.endsWith('.aistudio.google.com')
+  ) {
+    return true;
+  }
+  const hostingRoot = getConfiguredHostingRootDomain();
+  if (hostingRoot && hostname === hostingRoot) {
+    return true;
+  }
+  const appUrlRaw = process.env.APP_URL?.trim();
+  if (appUrlRaw) {
+    try {
+      const appHost = new URL(appUrlRaw).hostname.toLowerCase();
+      if (appHost === hostname) return true;
+    } catch {
+      // ignore invalid APP_URL
+    }
+  }
+  return false;
+}
+
+// Serve hosted website directly via wildcard subdomain (<slug>.HOSTING_ROOT_DOMAIN) or custom domain
+app.use(async (req, res, next) => {
+  if (req.method !== 'GET' && req.method !== 'HEAD') return next();
+  if (req.path.startsWith('/api/') || req.path.startsWith('/sites/') || req.path.startsWith('/s/')) {
+    return next();
+  }
+  const rawHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+    .split(',')[0]
+    .split(':')[0]
+    .trim()
+    .toLowerCase();
+  if (!rawHost || isPlatformAppHost(rawHost)) {
+    return next();
+  }
+  try {
+    const rawWildcard = req.path === '/' ? '' : req.path.replace(/^\/+/, '');
+    const hostingRoot = getConfiguredHostingRootDomain();
+    if (hostingRoot && rawHost.endsWith(`.${hostingRoot}`)) {
+      const subdomain = rawHost.slice(0, -(hostingRoot.length + 1));
+      if (subdomain && !subdomain.includes('.') && subdomain !== 'www') {
+        const resolved = await resolveWebsiteIdFromKey(subdomain);
+        if (!resolved) {
+          return sendHostedNotFound(res, 'No hosted website matched this subdomain.', true);
+        }
+        return await handleServeHostedSite(res, resolved.websiteId, rawWildcard, '', true);
+      }
+    }
+
+    const candidateHosts = Array.from(
+      new Set([rawHost, rawHost.startsWith('www.') ? rawHost.slice(4) : `www.${rawHost}`])
+    );
+    const matchedSites = await db
+      .select({ id: websites.id })
+      .from(websites)
+      .where(inArray(sql`lower(${websites.domain})`, candidateHosts))
+      .limit(1);
+    let targetSiteId = matchedSites[0]?.id;
+    if (!targetSiteId) {
+      const matchedCfg = await db
+        .select({ websiteId: deploymentConfigs.websiteId })
+        .from(deploymentConfigs)
+        .where(inArray(sql`lower(${deploymentConfigs.customDomain})`, candidateHosts))
+        .limit(1);
+      targetSiteId = matchedCfg[0]?.websiteId;
+    }
+    if (!targetSiteId) return next();
+    return await handleServeHostedSite(res, targetSiteId, rawWildcard, '', true);
+  } catch (err) {
+    console.error('Custom domain / subdomain host lookup error:', err);
+    return next();
+  }
 });
 
 // ============================================================================
@@ -5244,12 +8699,23 @@ app.get('/sites/:websiteId/*', (req, res) => {
 // ============================================================================
 
 async function startServer() {
+  warnIfDefaultSecretsUsed();
+  await runSaasBootstrap().catch((err) => {
+    console.warn('Initial SaaS bootstrap warning:', err);
+  });
   const isProd = process.env.NODE_ENV === 'production';
+  const httpServer = http.createServer(app);
 
   if (!isProd) {
     const { createServer: createViteServer } = await import('vite');
     const vite = await createViteServer({
-      server: { middlewareMode: true },
+      server: {
+        middlewareMode: true,
+        allowedHosts: true,
+        ws: { server: httpServer },
+        hmr: false,
+        watch: null,
+      },
       appType: 'spa',
     });
     app.use(vite.middlewares);
@@ -5275,13 +8741,44 @@ async function startServer() {
   }
 
   const port = Number(process.env.PORT || 3000);
-  app.listen(port, '0.0.0.0', () => {
+  httpServer.listen(port, '0.0.0.0', () => {
     console.log(`WebManager Pro server listening on http://0.0.0.0:${port}`);
 
-    // Background uptime & SSL monitor every 15 minutes (non-blocking)
+    // Initial non-blocking billing automation check + diagnostics self-heal check
+    setTimeout(() => {
+      runBillingAutomationCycle().catch((err) => {
+        console.warn('Initial billing automation tick failed:', err);
+      });
+    }, 10_000).unref();
+
+    setTimeout(() => {
+      runScheduledAutoDiagnostics().catch((err) => {
+        console.warn('Initial auto-diagnostics tick failed:', err);
+      });
+      runScheduledBackupsCycle().catch((err) => {
+        console.warn('Initial scheduled backups tick failed:', err);
+      });
+      runScheduledSiteGuardianCycle().catch((err) => {
+        console.warn('Initial Site Guardian audit tick failed:', err);
+      });
+    }, 20_000).unref();
+
+    // Background uptime & SSL monitor + billing automation + auto-diagnostics + scheduled backups + Site Guardian every 15 minutes
     const monitorTimer = setInterval(() => {
       runScheduledUptimeMonitor().catch((err) => {
         console.warn('Background uptime monitor tick failed:', err);
+      });
+      runBillingAutomationCycle().catch((err) => {
+        console.warn('Background billing automation tick failed:', err);
+      });
+      runScheduledAutoDiagnostics().catch((err) => {
+        console.warn('Background auto-diagnostics tick failed:', err);
+      });
+      runScheduledBackupsCycle().catch((err) => {
+        console.warn('Background scheduled backups tick failed:', err);
+      });
+      runScheduledSiteGuardianCycle().catch((err) => {
+        console.warn('Background Site Guardian audit tick failed:', err);
       });
     }, 15 * 60 * 1000);
     monitorTimer.unref();

@@ -1,13 +1,70 @@
 import crypto from 'node:crypto';
+import fs from 'node:fs';
+import path from 'node:path';
 
-const runtimeFallbackKey = crypto.randomBytes(32);
+interface RuntimeSecretStore {
+  sessionSecret: string;
+  encryptionSecret: string;
+}
+
+const RUNTIME_SECRETS_FILE = path.resolve(process.cwd(), '.wmp-runtime-secrets.json');
+let cachedFallbackSecrets: RuntimeSecretStore | null = null;
+let warnedMissingSecrets = false;
+
+function getOrCreateFallbackSecrets(): RuntimeSecretStore {
+  if (cachedFallbackSecrets) return cachedFallbackSecrets;
+  try {
+    if (fs.existsSync(RUNTIME_SECRETS_FILE)) {
+      const parsed = JSON.parse(fs.readFileSync(RUNTIME_SECRETS_FILE, 'utf8')) as Partial<RuntimeSecretStore>;
+      if (parsed.sessionSecret && parsed.encryptionSecret) {
+        cachedFallbackSecrets = {
+          sessionSecret: parsed.sessionSecret,
+          encryptionSecret: parsed.encryptionSecret,
+        };
+        return cachedFallbackSecrets;
+      }
+    }
+  } catch {
+    // Regenerate if unreadable
+  }
+
+  const generated: RuntimeSecretStore = {
+    sessionSecret: crypto.randomBytes(32).toString('hex'),
+    encryptionSecret: crypto.randomBytes(32).toString('hex'),
+  };
+  try {
+    fs.writeFileSync(RUNTIME_SECRETS_FILE, JSON.stringify(generated, null, 2), { mode: 0o600 });
+  } catch {
+    // Read-only filesystem fallback remains in-memory
+  }
+  cachedFallbackSecrets = generated;
+  return generated;
+}
+
+export function warnIfDefaultSecretsUsed(): void {
+  if (warnedMissingSecrets) return;
+  warnedMissingSecrets = true;
+  if (!process.env.SESSION_SECRET || process.env.SESSION_SECRET.length < 16) {
+    console.warn(
+      '[security] SESSION_SECRET is not set in environment; using persisted local fallback (.wmp-runtime-secrets.json). Set SESSION_SECRET in production.'
+    );
+  }
+  if (
+    (!process.env.GITHUB_TOKEN_ENCRYPTION_KEY || process.env.GITHUB_TOKEN_ENCRYPTION_KEY.length < 16) &&
+    (!process.env.SESSION_SECRET || process.env.SESSION_SECRET.length < 16)
+  ) {
+    console.warn(
+      '[security] GITHUB_TOKEN_ENCRYPTION_KEY is not set in environment; using persisted local fallback. Set GITHUB_TOKEN_ENCRYPTION_KEY in production.'
+    );
+  }
+}
 
 function getSessionKey(): Buffer {
   const secret = process.env.SESSION_SECRET;
   if (secret && secret.length >= 16) {
     return crypto.createHash('sha256').update(secret).digest();
   }
-  return runtimeFallbackKey;
+  return crypto.createHash('sha256').update(getOrCreateFallbackSecrets().sessionSecret).digest();
 }
 
 function getEncryptionKey(): Buffer {
@@ -15,7 +72,15 @@ function getEncryptionKey(): Buffer {
   if (secret && secret.length >= 16) {
     return crypto.createHash('sha256').update(secret).digest();
   }
-  return runtimeFallbackKey;
+  return crypto.createHash('sha256').update(getOrCreateFallbackSecrets().encryptionSecret).digest();
+}
+
+export function getOAuthStateSecret(): string {
+  const secret = process.env.SESSION_SECRET;
+  if (secret && secret.length >= 16) {
+    return secret;
+  }
+  return getOrCreateFallbackSecrets().sessionSecret;
 }
 
 export function hashPassword(password: string): string {
@@ -38,14 +103,17 @@ export function verifyPassword(password: string, storedHash: string): boolean {
 export interface SessionTokenPayload {
   profileId: string;
   email: string;
+  iat: number;
   exp: number;
 }
 
 export function signSessionToken(profileId: string, email: string, ttlSeconds = 60 * 60 * 12): string {
+  const nowSec = Math.floor(Date.now() / 1000);
   const payload: SessionTokenPayload = {
     profileId,
     email,
-    exp: Math.floor(Date.now() / 1000) + ttlSeconds,
+    iat: nowSec,
+    exp: nowSec + ttlSeconds,
   };
   const data = Buffer.from(JSON.stringify(payload)).toString('base64url');
   const sig = crypto.createHmac('sha256', getSessionKey()).update(data).digest('base64url');
@@ -69,6 +137,9 @@ export function verifySessionToken(token: string): SessionTokenPayload | null {
     const parsed = JSON.parse(Buffer.from(data, 'base64url').toString('utf8')) as SessionTokenPayload;
     if (!parsed.profileId || !parsed.email || typeof parsed.exp !== 'number') return null;
     if (parsed.exp < Math.floor(Date.now() / 1000)) return null;
+    if (typeof parsed.iat !== 'number') {
+      parsed.iat = Math.max(0, parsed.exp - 60 * 60 * 12);
+    }
     return parsed;
   } catch {
     return null;
@@ -98,3 +169,8 @@ export function decryptSecret(ciphertext: string): string {
 export function generateInviteToken(): string {
   return crypto.randomBytes(24).toString('hex');
 }
+
+export function hashLookupToken(rawToken: string): string {
+  return crypto.createHash('sha256').update(rawToken).digest('hex');
+}
+

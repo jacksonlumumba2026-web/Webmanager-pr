@@ -3,7 +3,7 @@ import { Link } from 'react-router-dom';
 import { Copy, MailPlus, Plus, Search, Trash2, Upload, X } from 'lucide-react';
 import { DashboardLayout } from '../../components/layouts/DashboardLayout.tsx';
 import { StatusText } from '../../components/common/StatusText.tsx';
-import { apiRequest } from '../../services/api.ts';
+import { apiRequest, readApiCache } from '../../services/api.ts';
 import type { ClientRecord } from '../../types/index.ts';
 
 interface BulkClientRow {
@@ -37,8 +37,10 @@ const emptyBulkRow = (): BulkClientRow => ({
 });
 
 export function ClientsPage() {
-  const [clients, setClients] = useState<ClientRecord[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [clients, setClients] = useState<ClientRecord[]>(
+    () => readApiCache<ClientRecord[]>('/api/clients') ?? []
+  );
+  const [loading, setLoading] = useState(() => !readApiCache('/api/clients'));
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState<string>('all');
   const [showCreate, setShowCreate] = useState(false);
@@ -54,6 +56,8 @@ export function ClientsPage() {
   const [businessName, setBusinessName] = useState('');
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('');
+  const [address, setAddress] = useState('');
+  const [country, setCountry] = useState('KE');
   const [notes, setNotes] = useState('');
   const [websiteName, setWebsiteName] = useState('');
   const [websiteDomain, setWebsiteDomain] = useState('');
@@ -108,6 +112,8 @@ export function ClientsPage() {
           businessName,
           email,
           phone,
+          address: address.trim() || undefined,
+          country: country.trim() || 'US',
           notes,
           websiteName: websiteName.trim() || undefined,
           websiteDomain: websiteDomain.trim() || undefined,
@@ -132,6 +138,8 @@ export function ClientsPage() {
       setBusinessName('');
       setEmail('');
       setPhone('');
+      setAddress('');
+      setCountry('US');
       setNotes('');
       setWebsiteName('');
       setWebsiteDomain('');
@@ -228,8 +236,8 @@ export function ClientsPage() {
     }
   };
 
-  const handleToggleStatus = async (client: ClientRecord) => {
-    const nextStatus = client.status === 'suspended' ? 'active' : 'suspended';
+  const handleToggleStatus = async (client: ClientRecord, explicitStatus?: 'active' | 'suspended' | 'archived') => {
+    const nextStatus = explicitStatus || (client.status === 'suspended' ? 'active' : 'suspended');
     try {
       await apiRequest(`/api/clients/${client.id}`, {
         method: 'PATCH',
@@ -339,8 +347,8 @@ export function ClientsPage() {
               className="w-full pl-9 pr-3 py-2 text-sm bg-white border border-slate-200 rounded-lg focus:outline-none focus:border-blue-700"
             />
           </div>
-          <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg w-fit">
-            {['all', 'active', 'pending', 'suspended'].map((st) => (
+          <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg w-fit overflow-x-auto">
+            {['all', 'active', 'pending', 'suspended', 'archived'].map((st) => (
               <button
                 key={st}
                 type="button"
@@ -412,7 +420,9 @@ export function ClientsPage() {
                       >
                         {c.businessName}
                       </Link>
-                      <span className="text-xs text-slate-500">{c.fullName}</span>
+                      <span className="text-xs text-slate-500">
+                        {c.fullName}{c.country ? ` · ${c.country}` : ''}
+                      </span>
                     </td>
                     <td className="py-3 px-4">
                       <p className="text-slate-700">{c.email}</p>
@@ -449,6 +459,15 @@ export function ClientsPage() {
                         className="text-xs font-medium text-slate-600 hover:text-slate-900"
                       >
                         {c.status === 'suspended' ? 'Reactivate' : 'Suspend'}
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() =>
+                          handleToggleStatus(c, c.status === 'archived' ? 'active' : 'archived')
+                        }
+                        className="text-xs font-medium text-slate-500 hover:text-slate-900"
+                      >
+                        {c.status === 'archived' ? 'Restore' : 'Archive'}
                       </button>
                     </td>
                   </tr>
@@ -520,6 +539,32 @@ export function ClientsPage() {
                     className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
                     placeholder="+254 720 000 000"
                   />
+                </div>
+              </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Address / City</label>
+                  <input
+                    type="text"
+                    value={address}
+                    onChange={(e) => setAddress(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                    placeholder="Westlands Business Park, Nairobi"
+                  />
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Country</label>
+                  <select
+                    value={country}
+                    onChange={(e) => setCountry(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                  >
+                    {['US', 'KE', 'NG', 'GB', 'CA', 'ZA', 'AU', 'DE', 'IN', 'SG'].map((code) => (
+                      <option key={code} value={code}>
+                        {code}
+                      </option>
+                    ))}
+                  </select>
                 </div>
               </div>
 

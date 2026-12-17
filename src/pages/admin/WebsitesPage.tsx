@@ -1,16 +1,23 @@
 import React, { useCallback, useEffect, useState } from 'react';
 import { Link, useNavigate } from 'react-router-dom';
-import { ExternalLink, Plus, Search, X } from 'lucide-react';
+import { ExternalLink, Lock, Plus, Search, X } from 'lucide-react';
 import { DashboardLayout } from '../../components/layouts/DashboardLayout.tsx';
 import { StatusText } from '../../components/common/StatusText.tsx';
-import { apiRequest } from '../../services/api.ts';
-import type { ClientRecord, WebsiteRecord } from '../../types/index.ts';
+import { DomainPropagationPanel } from '../../components/websites/DomainPropagationPanel.tsx';
+import { apiRequest, readApiCache } from '../../services/api.ts';
+import { syncWebsiteDomainStatusToFirestore } from '../../services/firestoreDomainStatus.ts';
+import type { ClientRecord, HostingAccountRecord, WebsiteRecord } from '../../types/index.ts';
 
 export function WebsitesPage() {
   const navigate = useNavigate();
-  const [websites, setWebsites] = useState<WebsiteRecord[]>([]);
-  const [clients, setClients] = useState<ClientRecord[]>([]);
-  const [loading, setLoading] = useState(true);
+  const [websites, setWebsites] = useState<WebsiteRecord[]>(
+    () => readApiCache<WebsiteRecord[]>('/api/websites') ?? []
+  );
+  const [clients, setClients] = useState<ClientRecord[]>(
+    () => readApiCache<ClientRecord[]>('/api/clients') ?? []
+  );
+  const [hostingAccounts, setHostingAccounts] = useState<HostingAccountRecord[]>([]);
+  const [loading, setLoading] = useState(() => !readApiCache('/api/websites'));
   const [search, setSearch] = useState('');
   const [statusFilter, setStatusFilter] = useState('all');
   const [showCreate, setShowCreate] = useState(false);
@@ -21,18 +28,27 @@ export function WebsitesPage() {
   const [domain, setDomain] = useState('');
   const [liveUrl, setLiveUrl] = useState('');
   const [hostingProvider, setHostingProvider] = useState('managed_hosting');
+  const [hostingType, setHostingType] = useState('managed');
+  const [hostingAccountId, setHostingAccountId] = useState('');
+  const [category, setCategory] = useState('business');
+  const [expiresAt, setExpiresAt] = useState('');
   const [description, setDescription] = useState('');
   const [scaffoldStarter, setScaffoldStarter] = useState(true);
+  const [hideSecrets, setHideSecrets] = useState(true);
   const [saving, setSaving] = useState(false);
 
   const loadData = useCallback(async () => {
     try {
-      const [sitesData, clientsData] = await Promise.all([
+      const [sitesData, clientsData, hostingData] = await Promise.all([
         apiRequest<WebsiteRecord[]>('/api/websites'),
         apiRequest<ClientRecord[]>('/api/clients'),
+        apiRequest<HostingAccountRecord[]>('/api/hosting/accounts').catch(
+          () => [] as HostingAccountRecord[]
+        ),
       ]);
       setWebsites(sitesData);
       setClients(clientsData);
+      setHostingAccounts(hostingData);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load websites.');
     } finally {
@@ -57,16 +73,32 @@ export function WebsitesPage() {
           domain,
           liveUrl,
           hostingProvider,
+          hostingType,
+          hostingAccountId: hostingAccountId || null,
+          category,
+          expiresAt: expiresAt || undefined,
           description,
           scaffoldStarter,
+          hideSecrets,
         }),
       });
+      if (created.domainStatus) {
+        await syncWebsiteDomainStatusToFirestore({
+          websiteId: created.id,
+          organizationId: created.organizationId,
+          domainStatus: created.domainStatus,
+        }).catch(() => false);
+      }
       setShowCreate(false);
       setName('');
       setClientId('');
       setDomain('');
       setLiveUrl('');
       setHostingProvider('managed_hosting');
+      setHostingType('managed');
+      setHostingAccountId('');
+      setCategory('business');
+      setExpiresAt('');
       setDescription('');
       navigate(`/websites/${created.id}`);
     } catch (err) {
@@ -137,7 +169,7 @@ export function WebsitesPage() {
             />
           </div>
           <div className="flex items-center gap-1 p-1 bg-slate-100 rounded-lg w-fit overflow-x-auto">
-            {['all', 'active', 'pending', 'attention', 'archived'].map((st) => (
+            {['all', 'active', 'pending', 'attention', 'suspended', 'archived'].map((st) => (
               <button
                 key={st}
                 type="button"
@@ -197,14 +229,17 @@ export function WebsitesPage() {
                       >
                         {site.name}
                       </Link>
+                      <span className="text-[11px] text-slate-500 capitalize">
+                        {site.category || 'business'} · {site.hostingType || 'managed'}
+                      </span>
                       {site.liveUrl && (
                         <a
                           href={site.liveUrl}
                           target="_blank"
                           rel="noopener noreferrer"
-                          className="inline-flex items-center gap-1 text-xs text-slate-500 hover:text-blue-700"
+                          className="inline-flex items-center gap-1 text-xs text-slate-500 hover:text-blue-700 ml-2"
                         >
-                          <span className="truncate max-w-[200px]">{site.liveUrl}</span>
+                          <span className="truncate max-w-[180px]">{site.liveUrl}</span>
                           <ExternalLink className="w-3 h-3 shrink-0" />
                         </a>
                       )}
@@ -225,6 +260,10 @@ export function WebsitesPage() {
                             {site.lastResponseTimeMs != null ? ` · ${site.lastResponseTimeMs}ms` : ''}
                           </p>
                         )}
+                        <p className="text-[11px] text-slate-500 inline-flex items-center gap-1">
+                          <Lock className={`w-3 h-3 ${site.hideSecrets !== false ? 'text-emerald-700' : 'text-amber-700'}`} />
+                          <span>{site.hideSecrets !== false ? 'Secrets hidden' : 'Secrets unmasked'}</span>
+                        </p>
                       </div>
                     </td>
                     <td className="py-3 px-4 text-xs text-slate-500 font-mono tabular-nums whitespace-nowrap">
@@ -251,6 +290,13 @@ export function WebsitesPage() {
             </table>
           )}
         </div>
+
+        <DomainPropagationPanel
+          websites={websites}
+          loading={loading}
+          onRefreshWebsites={loadData}
+          onAddWebsiteClick={() => setShowCreate(true)}
+        />
       </div>
 
       {showCreate && (
@@ -305,14 +351,74 @@ export function WebsitesPage() {
                   >
                     <option value="managed_hosting">WebManager Hosted (Instant Live URL)</option>
                     <option value="github_pages">GitHub Pages</option>
+                    <option value="vercel">Vercel</option>
+                    <option value="netlify">Netlify</option>
+                    <option value="cpanel">cPanel Shared / Reseller</option>
+                    <option value="vps">Dedicated / Cloud VPS</option>
                     <option value="custom_domain">Custom Domain</option>
-                    <option value="other">Other Provider (Future Adapter)</option>
+                    <option value="other">Other Provider</option>
                   </select>
-                  <p className="text-[11px] text-slate-500 mt-1">
-                    Recommended: WebManager Hosted gives a live URL immediately without GitHub.
-                  </p>
                 </div>
               </div>
+              <div className="grid grid-cols-1 sm:grid-cols-3 gap-4">
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Category</label>
+                  <select
+                    value={category}
+                    onChange={(e) => setCategory(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                  >
+                    <option value="business">Business</option>
+                    <option value="ecommerce">E-Commerce</option>
+                    <option value="saas">SaaS / Web App</option>
+                    <option value="portfolio">Portfolio</option>
+                    <option value="landing">Landing Page</option>
+                    <option value="blog">Blog / Editorial</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Hosting Type</label>
+                  <select
+                    value={hostingType}
+                    onChange={(e) => setHostingType(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                  >
+                    <option value="managed">Managed</option>
+                    <option value="static">Static</option>
+                    <option value="serverless">Serverless</option>
+                    <option value="shared">Shared (cPanel)</option>
+                    <option value="vps">VPS / Dedicated</option>
+                  </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Renewal / Expiry</label>
+                  <input
+                    type="date"
+                    value={expiresAt}
+                    onChange={(e) => setExpiresAt(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono"
+                  />
+                </div>
+              </div>
+              {hostingAccounts.length > 0 && (
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">
+                    Linked Hosting Account (Optional)
+                  </label>
+                  <select
+                    value={hostingAccountId}
+                    onChange={(e) => setHostingAccountId(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                  >
+                    <option value="">None / Default Workspace</option>
+                    {hostingAccounts.map((acc) => (
+                      <option key={acc.id} value={acc.id}>
+                        {acc.accountLabel} ({acc.provider})
+                      </option>
+                    ))}
+                  </select>
+                </div>
+              )}
               <div className="grid grid-cols-1 sm:grid-cols-2 gap-4">
                 <div>
                   <label className="block text-xs font-medium text-slate-700 mb-1">
@@ -355,6 +461,15 @@ export function WebsitesPage() {
                   className="rounded border-slate-300"
                 />
                 <span>Scaffold starter HTML, CSS, JS, and README files</span>
+              </label>
+              <label className="flex items-center gap-2 text-sm text-slate-700">
+                <input
+                  type="checkbox"
+                  checked={hideSecrets}
+                  onChange={(e) => setHideSecrets(e.target.checked)}
+                  className="rounded border-slate-300"
+                />
+                <span>Hide &amp; protect secrets from public hosting, exports, and GitHub commits</span>
               </label>
 
               <div className="flex justify-end gap-3 pt-2">

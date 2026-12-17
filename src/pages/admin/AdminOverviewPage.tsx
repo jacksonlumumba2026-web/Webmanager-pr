@@ -15,7 +15,7 @@ import { DashboardLayout } from '../../components/layouts/DashboardLayout.tsx';
 import { StatusText } from '../../components/common/StatusText.tsx';
 import { formatInvoiceMoney } from '../../components/billing/InvoiceModal.tsx';
 import { useAuth } from '../../context/AuthContext.tsx';
-import { apiRequest } from '../../services/api.ts';
+import { apiRequest, readApiCache } from '../../services/api.ts';
 import type {
   ActivityLogRecord,
   ClientRecord,
@@ -42,10 +42,29 @@ interface OverviewResponse {
   recentDeployments: DeploymentRecord[];
 }
 
+function isValidOverviewResponse(val: unknown): val is OverviewResponse {
+  if (!val || typeof val !== 'object') return false;
+  const candidate = val as Partial<OverviewResponse>;
+  return Boolean(
+    candidate.metrics &&
+      typeof candidate.metrics.totalClients === 'number' &&
+      Array.isArray(candidate.recentClients) &&
+      Array.isArray(candidate.recentWebsites) &&
+      Array.isArray(candidate.recentActivities) &&
+      Array.isArray(candidate.recentDeployments)
+  );
+}
+
 export function AdminOverviewPage() {
-  const { getAuthToken } = useAuth();
-  const [data, setData] = useState<OverviewResponse | null>(null);
-  const [loading, setLoading] = useState(true);
+  const { getAuthToken, organization } = useAuth();
+  const [data, setData] = useState<OverviewResponse | null>(() => {
+    const cached = readApiCache<OverviewResponse>('/api/admin/overview');
+    return isValidOverviewResponse(cached) ? cached : null;
+  });
+  const [loading, setLoading] = useState(() => {
+    const cached = readApiCache<OverviewResponse>('/api/admin/overview');
+    return !isValidOverviewResponse(cached);
+  });
   const [error, setError] = useState<string | null>(null);
   const [healthNotice, setHealthNotice] = useState<string | null>(null);
   const [checkingHealth, setCheckingHealth] = useState(false);
@@ -55,7 +74,10 @@ export function AdminOverviewPage() {
   const loadOverview = useCallback(async () => {
     try {
       const res = await apiRequest<OverviewResponse>('/api/admin/overview');
-      setData(res);
+      if (isValidOverviewResponse(res)) {
+        setData(res);
+      }
+      setError(null);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load dashboard.');
     } finally {
@@ -188,29 +210,29 @@ export function AdminOverviewPage() {
                 {
                   step: '1. Add a Client',
                   desc: 'Create a client account and email or copy their portal login link.',
-                  done: (data?.metrics.totalClients ?? 0) > 0,
+                  done: (data?.metrics?.totalClients ?? 0) > 0,
                   to: '/dashboard/clients',
                   cta: 'Go to Clients',
                 },
                 {
                   step: '2. Create Website',
                   desc: 'Add a website and assign it to the client (instant WebManager hosting included).',
-                  done: (data?.metrics.totalWebsites ?? 0) > 0,
+                  done: (data?.metrics?.totalWebsites ?? 0) > 0,
                   to: '/dashboard/websites',
                   cta: 'Go to Websites',
                 },
                 {
                   step: '3. Upload & Preview',
                   desc: 'Upload your .zip, import a live URL, or edit files and preview before publishing.',
-                  done: (data?.metrics.totalWebsites ?? 0) > 0,
-                  to: data?.recentWebsites[0] ? `/websites/${data.recentWebsites[0].id}` : '/dashboard/websites',
+                  done: (data?.metrics?.totalWebsites ?? 0) > 0,
+                  to: data?.recentWebsites?.[0] ? `/websites/${data.recentWebsites[0].id}` : '/dashboard/websites',
                   cta: 'Open Workspace',
                 },
                 {
                   step: '4. Publish Live',
                   desc: 'Click Publish Now in the Publishing tab and optionally notify the client by email.',
-                  done: (data?.metrics.activeWebsites ?? 0) > 0,
-                  to: data?.recentWebsites[0] ? `/websites/${data.recentWebsites[0].id}` : '/dashboard/websites',
+                  done: (data?.metrics?.activeWebsites ?? 0) > 0,
+                  to: data?.recentWebsites?.[0] ? `/websites/${data.recentWebsites[0].id}` : '/dashboard/websites',
                   cta: 'Publish Site',
                 },
               ].map((item) => (
@@ -249,24 +271,27 @@ export function AdminOverviewPage() {
         {/* Metrics Row */}
         <div className="grid grid-cols-2 md:grid-cols-4 xl:grid-cols-8 gap-3">
           {[
-            { label: 'Clients', value: data?.metrics.totalClients ?? 0 },
-            { label: 'Websites', value: data?.metrics.totalWebsites ?? 0 },
-            { label: 'Active Sites', value: data?.metrics.activeWebsites ?? 0 },
-            { label: 'Open Requests', value: data?.metrics.openChangeRequests ?? 0 },
+            { label: 'Clients', value: data?.metrics?.totalClients ?? 0 },
+            { label: 'Websites', value: data?.metrics?.totalWebsites ?? 0 },
+            { label: 'Active Sites', value: data?.metrics?.activeWebsites ?? 0 },
+            { label: 'Open Requests', value: data?.metrics?.openChangeRequests ?? 0 },
             {
               label: 'Sites Down',
-              value: data?.metrics.sitesDownCount ?? 0,
-              alert: (data?.metrics.sitesDownCount ?? 0) > 0,
+              value: data?.metrics?.sitesDownCount ?? 0,
+              alert: (data?.metrics?.sitesDownCount ?? 0) > 0,
             },
             {
               label: 'SSL < 30d',
-              value: data?.metrics.expiringSslCount ?? 0,
-              alert: (data?.metrics.expiringSslCount ?? 0) > 0,
+              value: data?.metrics?.expiringSslCount ?? 0,
+              alert: (data?.metrics?.expiringSslCount ?? 0) > 0,
             },
-            { label: 'Unpaid Invoices', value: data?.metrics.outstandingInvoicesCount ?? 0 },
+            { label: 'Unpaid Invoices', value: data?.metrics?.outstandingInvoicesCount ?? 0 },
             {
               label: 'Receivables',
-              value: formatInvoiceMoney(data?.metrics.outstandingAmountCents ?? 0, 'USD'),
+              value: formatInvoiceMoney(
+                data?.metrics?.outstandingAmountCents ?? 0,
+                organization?.currency || 'KES'
+              ),
             },
           ].map((stat) => (
             <div

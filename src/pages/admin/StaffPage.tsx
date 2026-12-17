@@ -20,7 +20,9 @@ export function StaffPage() {
 
   const [fullName, setFullName] = useState('');
   const [email, setEmail] = useState('');
-  const [role, setRole] = useState<'staff' | 'agency_admin'>('staff');
+  const [role, setRole] = useState<
+    'staff' | 'agency_admin' | 'developer' | 'hosting_manager' | 'billing_manager' | 'support_staff'
+  >('staff');
   const [sending, setSending] = useState(false);
 
   const loadStaff = useCallback(async () => {
@@ -203,7 +205,7 @@ export function StaffPage() {
                       <StatusText status={m.status} />
                     </td>
                     <td className="py-3 px-4 text-right">
-                      {m.role !== 'super_admin' && (
+                      {m.role !== 'super_admin' && m.role !== 'owner' && (
                         <button
                           type="button"
                           onClick={() => handleToggleStatus(m)}
@@ -324,11 +326,25 @@ export function StaffPage() {
                 <label className="block text-xs font-medium text-slate-700 mb-1">Role</label>
                 <select
                   value={role}
-                  onChange={(e) => setRole(e.target.value as 'staff' | 'agency_admin')}
+                  onChange={(e) =>
+                    setRole(
+                      e.target.value as
+                        | 'staff'
+                        | 'agency_admin'
+                        | 'developer'
+                        | 'hosting_manager'
+                        | 'billing_manager'
+                        | 'support_staff'
+                    )
+                  }
                   className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
                 >
                   <option value="staff">Staff Member (Custom Permissions)</option>
-                  <option value="agency_admin">Agency Administrator</option>
+                  <option value="developer">Developer (Websites &amp; Deployments)</option>
+                  <option value="hosting_manager">Hosting &amp; Server Manager</option>
+                  <option value="billing_manager">Billing &amp; Invoice Manager</option>
+                  <option value="support_staff">Support Staff</option>
+                  <option value="agency_admin">Workspace Administrator</option>
                 </select>
               </div>
               <div className="flex justify-end gap-3 pt-2">

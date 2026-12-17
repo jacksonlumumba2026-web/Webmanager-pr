@@ -9,6 +9,7 @@ import { useAuth } from '../../context/AuthContext.tsx';
 import { apiRequest } from '../../services/api.ts';
 import type {
   ActivityLogRecord,
+  ClientCommunicationRecord,
   ClientRecord,
   InvitationRecord,
   InvoiceRecord,
@@ -37,13 +38,15 @@ export function ClientDetailPage() {
   const [businessName, setBusinessName] = useState('');
   const [email, setEmail] = useState('');
   const [phone, setPhone] = useState('');
+  const [address, setAddress] = useState('');
+  const [country, setCountry] = useState('KE');
   const [status, setStatus] = useState('active');
   const [notes, setNotes] = useState('');
   const [retainerPlan, setRetainerPlan] = useState('Standard Care');
   const [monthlyHoursIncluded, setMonthlyHoursIncluded] = useState('4');
   const [hoursUsedThisMonth, setHoursUsedThisMonth] = useState('0');
   const [monthlyFeeDollars, setMonthlyFeeDollars] = useState('0');
-  const [currency, setCurrency] = useState('USD');
+  const [currency, setCurrency] = useState('KES');
   const [renewalDate, setRenewalDate] = useState('');
   const [saving, setSaving] = useState(false);
   const [savedNotice, setSavedNotice] = useState<string | null>(null);
@@ -52,26 +55,38 @@ export function ClientDetailPage() {
   const [selectedInvoice, setSelectedInvoice] = useState<InvoiceRecord | null>(null);
   const [issuingInvoice, setIssuingInvoice] = useState(false);
 
+  const [comms, setComms] = useState<ClientCommunicationRecord[]>([]);
+  const [commChannel, setCommChannel] = useState<'note' | 'email' | 'call' | 'meeting'>('note');
+  const [commSubject, setCommSubject] = useState('');
+  const [commBody, setCommBody] = useState('');
+  const [savingComm, setSavingComm] = useState(false);
+
   const loadClient = useCallback(async () => {
     if (!id) return;
     try {
-      const [res, invs] = await Promise.all([
+      const [res, invs, commsRows] = await Promise.all([
         apiRequest<ClientDetailResponse>(`/api/clients/${id}`),
         apiRequest<InvoiceRecord[]>(`/api/invoices?clientId=${id}`),
+        apiRequest<ClientCommunicationRecord[]>(`/api/clients/${id}/communications`).catch(
+          () => [] as ClientCommunicationRecord[]
+        ),
       ]);
       setData(res);
       setClientInvoices(invs);
+      setComms(commsRows);
       setFullName(res.client.fullName);
       setBusinessName(res.client.businessName);
       setEmail(res.client.email);
       setPhone(res.client.phone || '');
+      setAddress(res.client.address || '');
+      setCountry(res.client.country || 'KE');
       setStatus(res.client.status);
       setNotes(res.client.notes || '');
       setRetainerPlan(res.client.retainerPlan || 'Standard Care');
       setMonthlyHoursIncluded(String(res.client.monthlyHoursIncluded ?? 4));
       setHoursUsedThisMonth(String(res.client.hoursUsedThisMonth ?? 0));
       setMonthlyFeeDollars(((res.client.monthlyFeeCents ?? 0) / 100).toFixed(2));
-      setCurrency(res.client.currency || 'USD');
+      setCurrency(res.client.currency || 'KES');
       setRenewalDate(res.client.renewalDate ? res.client.renewalDate.slice(0, 10) : '');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to load client.');
@@ -83,6 +98,33 @@ export function ClientDetailPage() {
   useEffect(() => {
     loadClient();
   }, [loadClient]);
+
+  const handleAddCommunication = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!id || !commSubject.trim() || !commBody.trim()) return;
+    setSavingComm(true);
+    setError(null);
+    try {
+      const created = await apiRequest<ClientCommunicationRecord>(
+        `/api/clients/${id}/communications`,
+        {
+          method: 'POST',
+          body: JSON.stringify({
+            channel: commChannel,
+            subject: commSubject,
+            body: commBody,
+          }),
+        }
+      );
+      setComms((prev) => [created, ...prev]);
+      setCommSubject('');
+      setCommBody('');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to log communication.');
+    } finally {
+      setSavingComm(false);
+    }
+  };
 
   const handleIssueRetainerInvoice = async () => {
     if (!id || !data) return;
@@ -147,6 +189,8 @@ export function ClientDetailPage() {
           businessName,
           email,
           phone,
+          address,
+          country,
           status,
           notes,
           retainerPlan,
@@ -331,7 +375,32 @@ export function ClientDetailPage() {
                     <option value="active">Active</option>
                     <option value="pending">Pending</option>
                     <option value="suspended">Suspended</option>
+                    <option value="archived">Archived</option>
                   </select>
+                </div>
+                <div>
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Country</label>
+                  <select
+                    value={country}
+                    onChange={(e) => setCountry(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                  >
+                    {['US', 'KE', 'NG', 'GB', 'CA', 'ZA', 'AU', 'DE', 'IN', 'SG'].map((code) => (
+                      <option key={code} value={code}>
+                        {code}
+                      </option>
+                    ))}
+                  </select>
+                </div>
+                <div className="sm:col-span-2">
+                  <label className="block text-xs font-medium text-slate-700 mb-1">Address / City</label>
+                  <input
+                    type="text"
+                    value={address}
+                    onChange={(e) => setAddress(e.target.value)}
+                    className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg"
+                    placeholder="Street address, city, or region"
+                  />
                 </div>
               </div>
 
@@ -409,7 +478,7 @@ export function ClientDetailPage() {
                       onChange={(e) => setCurrency(e.target.value)}
                       className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white font-mono"
                     >
-                      {['USD', 'EUR', 'GBP', 'KES', 'CAD', 'AUD'].map((code) => (
+                      {['KES', 'USD', 'NGN', 'EUR', 'GBP', 'CAD', 'AUD'].map((code) => (
                         <option key={code} value={code}>
                           {code}
                         </option>
@@ -520,6 +589,73 @@ export function ClientDetailPage() {
                             View
                           </button>
                         </div>
+                      </div>
+                    ))}
+                  </div>
+                )}
+              </div>
+
+              <div className="bg-white border border-slate-200 rounded-xl overflow-hidden">
+                <div className="px-5 py-3.5 border-b border-slate-200">
+                  <h2 className="text-sm font-bold text-slate-900">Communication History</h2>
+                </div>
+                <form onSubmit={handleAddCommunication} className="p-4 border-b border-slate-100 space-y-2.5 bg-slate-50/50">
+                  <div className="grid grid-cols-3 gap-2">
+                    <select
+                      value={commChannel}
+                      onChange={(e) => setCommChannel(e.target.value as typeof commChannel)}
+                      className="px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                    >
+                      <option value="note">Note</option>
+                      <option value="email">Email</option>
+                      <option value="call">Phone Call</option>
+                      <option value="meeting">Meeting</option>
+                    </select>
+                    <input
+                      type="text"
+                      required
+                      value={commSubject}
+                      onChange={(e) => setCommSubject(e.target.value)}
+                      placeholder="Summary / Subject"
+                      className="col-span-2 px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                    />
+                  </div>
+                  <div className="flex gap-2">
+                    <input
+                      type="text"
+                      required
+                      value={commBody}
+                      onChange={(e) => setCommBody(e.target.value)}
+                      placeholder="Log call notes, feedback, or follow-up details..."
+                      className="flex-1 px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                    />
+                    <button
+                      type="submit"
+                      disabled={savingComm}
+                      className="px-3 py-1.5 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-50 whitespace-nowrap"
+                    >
+                      {savingComm ? 'Saving…' : 'Log'}
+                    </button>
+                  </div>
+                </form>
+                {comms.length === 0 ? (
+                  <p className="p-4 text-xs text-slate-500">No logged communications yet.</p>
+                ) : (
+                  <div className="divide-y divide-slate-100 max-h-60 overflow-y-auto">
+                    {comms.map((cm) => (
+                      <div key={cm.id} className="px-5 py-2.5 space-y-0.5 text-xs">
+                        <div className="flex items-center justify-between gap-2">
+                          <span className="font-semibold text-slate-900">
+                            <span className="uppercase font-mono text-[10px] px-1.5 py-0.5 bg-slate-100 rounded mr-1.5">
+                              {cm.channel}
+                            </span>
+                            {cm.subject}
+                          </span>
+                          <span className="font-mono text-[11px] text-slate-500 shrink-0">
+                            {new Date(cm.createdAt).toLocaleDateString()}
+                          </span>
+                        </div>
+                        <p className="text-slate-600">{cm.body}</p>
                       </div>
                     ))}
                   </div>

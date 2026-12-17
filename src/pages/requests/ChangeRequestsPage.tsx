@@ -1,10 +1,12 @@
-import React, { useCallback, useEffect, useState } from 'react';
-import { Download, Eye, FileText, Image as ImageIcon, Paperclip, Plus, X } from 'lucide-react';
+import React, { useCallback, useEffect, useRef, useState } from 'react';
+import { useSearchParams } from 'react-router-dom';
+import { Download, Eye, FileText, Image as ImageIcon, Paperclip, Plus, Wrench, X } from 'lucide-react';
 import { DashboardLayout } from '../../components/layouts/DashboardLayout.tsx';
 import { StatusText } from '../../components/common/StatusText.tsx';
 import { useAuth } from '../../context/AuthContext.tsx';
 import { apiRequest } from '../../services/api.ts';
 import type {
+  AutoFixChangeRequestResult,
   ChangeRequestAttachment,
   ChangeRequestRecord,
   WebsiteRecord,
@@ -37,6 +39,8 @@ function readFileAsDataUrl(file: File): Promise<string> {
 
 export function ChangeRequestsPage() {
   const { isAdminOrStaff, getAuthToken } = useAuth();
+  const [searchParams, setSearchParams] = useSearchParams();
+  const handledNewParamRef = useRef(false);
   const [requests, setRequests] = useState<ChangeRequestRecord[]>([]);
   const [websites, setWebsites] = useState<WebsiteRecord[]>([]);
   const [loading, setLoading] = useState(true);
@@ -48,11 +52,15 @@ export function ChangeRequestsPage() {
   const [description, setDescription] = useState('');
   const [priority, setPriority] = useState<'low' | 'normal' | 'high' | 'urgent'>('normal');
   const [pendingAttachments, setPendingAttachments] = useState<PendingAttachment[]>([]);
+  const [autoFixOnSubmit, setAutoFixOnSubmit] = useState(false);
   const [submitting, setSubmitting] = useState(false);
+  const [autoFixingId, setAutoFixingId] = useState<string | null>(null);
+  const [notice, setNotice] = useState<string | null>(null);
 
   const [activeResponseId, setActiveResponseId] = useState<string | null>(null);
   const [responseText, setResponseText] = useState('');
   const [responseStatus, setResponseStatus] = useState('in_progress');
+  const [savingUpdate, setSavingUpdate] = useState(false);
 
   const [previewModal, setPreviewModal] = useState<{
     name: string;
@@ -81,6 +89,16 @@ export function ChangeRequestsPage() {
   useEffect(() => {
     loadData();
   }, [loadData]);
+
+  useEffect(() => {
+    if (!handledNewParamRef.current && searchParams.get('new') === '1' && websites.length > 0) {
+      handledNewParamRef.current = true;
+      setShowCreate(true);
+      const next = new URLSearchParams(searchParams);
+      next.delete('new');
+      setSearchParams(next, { replace: true });
+    }
+  }, [searchParams, setSearchParams, websites.length]);
 
   useEffect(() => {
     return () => {
@@ -125,23 +143,43 @@ export function ChangeRequestsPage() {
 
   const handleSubmitRequest = async (e: React.FormEvent) => {
     e.preventDefault();
+    if (!websiteId) {
+      setError('Please select a website before submitting.');
+      return;
+    }
     setSubmitting(true);
     setError(null);
+    setNotice(null);
     try {
-      await apiRequest('/api/change-requests', {
+      const created = await apiRequest<
+        ChangeRequestRecord & {
+          autoFixResult?: AutoFixChangeRequestResult;
+          autoFixError?: string;
+        }
+      >('/api/change-requests', {
         method: 'POST',
+        timeoutMs: autoFixOnSubmit ? 120_000 : 45_000,
         body: JSON.stringify({
           websiteId,
           title,
           description,
           priority,
           attachments: pendingAttachments,
+          autoFix: autoFixOnSubmit,
         }),
       });
+      if (created.autoFixResult) {
+        setNotice(created.autoFixResult.summary);
+      } else if (created.autoFixError) {
+        setNotice(`Change request saved, but automated fix stopped: ${created.autoFixError}`);
+      } else {
+        setNotice('Change request submitted.');
+      }
       setShowCreate(false);
       setTitle('');
       setDescription('');
       setPendingAttachments([]);
+      setAutoFixOnSubmit(false);
       await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to submit change request.');
@@ -150,13 +188,37 @@ export function ChangeRequestsPage() {
     }
   };
 
+  const handleAutoFixRequest = async (requestId: string) => {
+    setAutoFixingId(requestId);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiRequest<{ result: AutoFixChangeRequestResult }>(
+        `/api/change-requests/${requestId}/auto-fix`,
+        {
+          method: 'POST',
+          timeoutMs: 120_000,
+          body: JSON.stringify({ publishAfterFix: true }),
+        }
+      );
+      setNotice(res.result.summary);
+      await loadData();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to run automated fix.');
+    } finally {
+      setAutoFixingId(null);
+    }
+  };
+
   const handleAdminUpdate = async (e: React.FormEvent) => {
     e.preventDefault();
     if (!activeResponseId) return;
+    setSavingUpdate(true);
     setError(null);
     try {
       await apiRequest(`/api/change-requests/${activeResponseId}`, {
         method: 'PATCH',
+        timeoutMs: 30_000,
         body: JSON.stringify({ status: responseStatus, adminResponse: responseText }),
       });
       setActiveResponseId(null);
@@ -164,6 +226,8 @@ export function ChangeRequestsPage() {
       await loadData();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to update change request.');
+    } finally {
+      setSavingUpdate(false);
     }
   };
 
@@ -237,13 +301,18 @@ export function ChangeRequestsPage() {
           <p className="text-sm text-slate-600 mt-1">
             {isAdminOrStaff
               ? 'Review, prioritize, and respond to client website update requests and reference assets.'
-              : 'Submit content, design, or feature update requests and attach logos, screenshots, or briefs.'}
+              : 'Tell us what you would like updated on your website and attach screenshots or photos—track our team’s progress below.'}
           </p>
         </div>
 
         {error && (
           <div className="p-3 rounded-lg border border-red-200 bg-red-50 text-sm text-red-700">
             {error}
+          </div>
+        )}
+        {notice && (
+          <div className="p-3 rounded-lg border border-blue-200 bg-blue-50 text-sm text-blue-900">
+            {notice}
           </div>
         )}
 
@@ -287,17 +356,30 @@ export function ChangeRequestsPage() {
                     </div>
 
                     {isAdminOrStaff && (
-                      <button
-                        type="button"
-                        onClick={() => {
-                          setActiveResponseId(reqItem.id);
-                          setResponseStatus(reqItem.status);
-                          setResponseText(reqItem.adminResponse || '');
-                        }}
-                        className="text-xs font-semibold text-blue-700 hover:underline self-start sm:self-center"
-                      >
-                        Update &amp; Respond
-                      </button>
+                      <div className="flex items-center gap-3 self-start sm:self-center">
+                        {reqItem.status !== 'resolved' && reqItem.status !== 'closed' && (
+                          <button
+                            type="button"
+                            disabled={autoFixingId === reqItem.id}
+                            onClick={() => handleAutoFixRequest(reqItem.id)}
+                            className="inline-flex items-center gap-1 px-2.5 py-1 text-xs font-semibold text-white bg-blue-700 rounded-md hover:bg-blue-800 disabled:opacity-50"
+                          >
+                            <Wrench className={`w-3 h-3 ${autoFixingId === reqItem.id ? 'animate-spin' : ''}`} />
+                            <span>{autoFixingId === reqItem.id ? 'Fixing…' : 'Auto-Fix Now'}</span>
+                          </button>
+                        )}
+                        <button
+                          type="button"
+                          onClick={() => {
+                            setActiveResponseId(reqItem.id);
+                            setResponseStatus(reqItem.status);
+                            setResponseText(reqItem.adminResponse || '');
+                          }}
+                          className="text-xs font-semibold text-blue-700 hover:underline"
+                        >
+                          Update &amp; Respond
+                        </button>
+                      </div>
                     )}
                   </div>
 
@@ -476,6 +558,23 @@ export function ChangeRequestsPage() {
                 )}
               </div>
 
+              <label className="flex items-start gap-2.5 p-3 rounded-lg border border-slate-200 bg-slate-50 text-xs text-slate-700 cursor-pointer">
+                <input
+                  type="checkbox"
+                  checked={autoFixOnSubmit}
+                  onChange={(e) => setAutoFixOnSubmit(e.target.checked)}
+                  className="mt-0.5 rounded border-slate-300"
+                />
+                <span>
+                  <span className="font-semibold text-slate-900 block">
+                    Attempt automated fix immediately
+                  </span>
+                  <span className="text-slate-500">
+                    Saves a safety backup snapshot and runs automated code &amp; bug repairs right after submission.
+                  </span>
+                </span>
+              </label>
+
               <div className="flex justify-end gap-3 pt-2">
                 <button
                   type="button"
@@ -548,9 +647,10 @@ export function ChangeRequestsPage() {
                 </button>
                 <button
                   type="submit"
-                  className="px-4 py-2 text-sm font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800"
+                  disabled={savingUpdate}
+                  className="px-4 py-2 text-sm font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-60"
                 >
-                  Save Update
+                  {savingUpdate ? 'Saving...' : 'Save Update'}
                 </button>
               </div>
             </form>

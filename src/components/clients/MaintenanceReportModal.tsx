@@ -9,9 +9,12 @@ interface MaintenanceReportModalProps {
 
 function formatMoney(cents: number | undefined, currency: string | undefined): string {
   const amount = (cents ?? 0) / 100;
-  const code = currency || 'USD';
+  const code = (currency || 'KES').toUpperCase();
   try {
-    return new Intl.NumberFormat('en-US', { style: 'currency', currency: code }).format(amount);
+    return new Intl.NumberFormat(code === 'KES' ? 'en-KE' : 'en-US', {
+      style: 'currency',
+      currency: code,
+    }).format(amount);
   } catch {
     return `${code} ${amount.toFixed(2)}`;
   }

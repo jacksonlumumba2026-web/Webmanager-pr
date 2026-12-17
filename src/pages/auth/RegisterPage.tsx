@@ -142,6 +142,17 @@ export function RegisterPage() {
             >
               {busy ? 'Creating Workspace...' : 'Create Agency Workspace'}
             </button>
+            <p className="text-xs text-slate-500 text-center leading-relaxed">
+              By creating a workspace, you agree to our{' '}
+              <Link to="/terms" className="text-blue-700 hover:underline font-medium">
+                Terms of Service
+              </Link>{' '}
+              and{' '}
+              <Link to="/privacy" className="text-blue-700 hover:underline font-medium">
+                Privacy Policy
+              </Link>
+              .
+            </p>
           </form>
 
           <div className="pt-4 border-t border-slate-200 text-xs text-slate-600 flex items-center justify-between">

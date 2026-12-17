@@ -2,6 +2,7 @@ type TokenProvider = () => Promise<string | null>;
 
 let activeTokenProvider: TokenProvider = async () => null;
 let activeCacheScope = 'anon';
+let activeWorkspaceId: string | null = null;
 
 const CACHE_PREFIX = 'wmp_api_cache_v1:';
 const MAX_CACHE_VALUE_CHARS = 180_000;
@@ -13,6 +14,14 @@ export function setApiTokenProvider(provider: TokenProvider) {
 
 export function setApiCacheScope(scope: string | null) {
   activeCacheScope = scope && scope.trim() ? scope.trim() : 'anon';
+}
+
+export function setActiveWorkspaceId(orgId: string | null) {
+  activeWorkspaceId = orgId && orgId.trim() ? orgId.trim() : null;
+}
+
+export function getActiveWorkspaceId(): string | null {
+  return activeWorkspaceId;
 }
 
 export function clearApiCache() {
@@ -68,19 +77,29 @@ function isCacheableGetPath(path: string): boolean {
 }
 
 function getCacheKey(path: string): string {
-  return `${CACHE_PREFIX}${activeCacheScope}:${path}`;
+  return `${CACHE_PREFIX}${activeCacheScope}:${activeWorkspaceId || 'default'}:${path}`;
 }
 
-function readCachedResponse<T>(path: string): T | null {
+export function readApiCache<T>(path: string): T | null {
   if (typeof window === 'undefined' || !isCacheableGetPath(path)) return null;
   try {
-    const raw = window.localStorage.getItem(getCacheKey(path));
+    const key = getCacheKey(path);
+    const raw = window.localStorage.getItem(key);
     if (!raw) return null;
     const parsed = JSON.parse(raw) as { data: T; savedAt: number };
-    return parsed?.data ?? null;
+    const val = parsed?.data;
+    if (val === undefined || val === null || typeof val === 'string') {
+      window.localStorage.removeItem(key);
+      return null;
+    }
+    return val;
   } catch {
     return null;
   }
+}
+
+function readCachedResponse<T>(path: string): T | null {
+  return readApiCache<T>(path);
 }
 
 function writeCachedResponse<T>(path: string, data: T): void {
@@ -126,7 +145,7 @@ export interface ApiRequestOptions extends RequestInit {
 }
 
 export async function apiRequest<T>(path: string, options: ApiRequestOptions = {}): Promise<T> {
-  const { timeoutMs = 20_000, skipCacheFallback = false, ...fetchOptions } = options;
+  const { timeoutMs = 12_000, skipCacheFallback = false, ...fetchOptions } = options;
   const method = (fetchOptions.method || 'GET').toUpperCase();
   const isIdempotent = method === 'GET' || method === 'HEAD';
 
@@ -135,8 +154,14 @@ export async function apiRequest<T>(path: string, options: ApiRequestOptions = {
   if (!headers.has('Content-Type') && fetchOptions.body && typeof fetchOptions.body === 'string') {
     headers.set('Content-Type', 'application/json');
   }
+  if (!headers.has('X-Requested-With')) {
+    headers.set('X-Requested-With', 'XMLHttpRequest');
+  }
   if (token) {
     headers.set('Authorization', `Bearer ${token}`);
+  }
+  if (activeWorkspaceId && !headers.has('X-Workspace-Id')) {
+    headers.set('X-Workspace-Id', activeWorkspaceId);
   }
 
   // If offline and this is a cacheable GET request, return cached data immediately
@@ -153,7 +178,7 @@ export async function apiRequest<T>(path: string, options: ApiRequestOptions = {
     }
   }
 
-  const maxAttempts = isIdempotent ? 3 : 1;
+  const maxAttempts = isIdempotent ? 2 : 1;
   let lastError: unknown = null;
 
   for (let attempt = 0; attempt < maxAttempts; attempt += 1) {
@@ -163,12 +188,14 @@ export async function apiRequest<T>(path: string, options: ApiRequestOptions = {
     try {
       const res = await fetch(path, {
         ...fetchOptions,
+        credentials: 'same-origin',
         headers,
         signal: fetchOptions.signal || controller?.signal,
       });
 
       const contentType = res.headers.get('content-type') || '';
-      const data = contentType.includes('application/json') ? await res.json() : await res.text();
+      const isJson = contentType.includes('application/json');
+      const data = isJson ? await res.json() : await res.text();
 
       if (!res.ok) {
         const message =
@@ -184,6 +211,21 @@ export async function apiRequest<T>(path: string, options: ApiRequestOptions = {
           continue;
         }
         throw apiErr;
+      }
+
+      if (path.startsWith('/api/') && !isJson) {
+        const htmlFallbackErr = new ApiError(
+          'Server returned an unexpected HTML response instead of JSON.',
+          res.status,
+          null,
+          true
+        );
+        if (isIdempotent && attempt < maxAttempts - 1) {
+          lastError = htmlFallbackErr;
+          await sleep(450 * (attempt + 1));
+          continue;
+        }
+        throw htmlFallbackErr;
       }
 
       if (isIdempotent) {

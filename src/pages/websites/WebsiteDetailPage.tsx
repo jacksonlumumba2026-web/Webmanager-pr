@@ -1,5 +1,5 @@
 import React, { Suspense, lazy, useCallback, useEffect, useMemo, useRef, useState } from 'react';
-import { useParams } from 'react-router-dom';
+import { Link, useParams } from 'react-router-dom';
 
 const MonacoEditor = lazy(() => import('@monaco-editor/react'));
 import {
@@ -18,6 +18,8 @@ import {
   GitBranch,
   Globe,
   Image as ImageIcon,
+  Lock,
+  MessageSquarePlus,
   Monitor,
   Pencil,
   RefreshCw,
@@ -34,8 +36,12 @@ import {
 } from 'lucide-react';
 import { DashboardLayout } from '../../components/layouts/DashboardLayout.tsx';
 import { StatusText } from '../../components/common/StatusText.tsx';
+import { WebsiteDatabasesPanel } from '../../components/websites/WebsiteDatabasesPanel.tsx';
+import { WebsiteSecretsPanel } from '../../components/websites/WebsiteSecretsPanel.tsx';
 import { useAuth } from '../../context/AuthContext.tsx';
-import { ApiError, apiRequest } from '../../services/api.ts';
+import { ApiError, apiRequest, getActiveWorkspaceId, readApiCache } from '../../services/api.ts';
+import { syncWebsiteDomainStatusToFirestore } from '../../services/firestoreDomainStatus.ts';
+import type { DomainPropagationStatus, SourceSyncResult } from '../../types/index.ts';
 import {
   inferMimeType,
   isBinaryImageFile,
@@ -48,10 +54,13 @@ import type {
   DeploymentRecord,
   GitHubRepoSummary,
   GitHubStatus,
+  HostingAccountRecord,
   InvitationRecord,
   UptimeCheckRecord,
   WebsiteCollaboratorRecord,
   WebsiteFileRecord,
+  WebsiteGuardianStatusResponse,
+  WebsiteMaintenanceRecord,
   WebsiteRecord,
   WebsiteRepositoryRecord,
 } from '../../types/index.ts';
@@ -67,6 +76,7 @@ interface WebsiteDetailResponse {
   deployments: DeploymentRecord[];
   collaborators: WebsiteCollaboratorRecord[];
   collaboratorInvites: InvitationRecord[];
+  hostingRootDomain?: string | null;
 }
 
 function resolveWorkspaceAssetPath(baseFilePath: string, rawRef: string): string | null {
@@ -115,33 +125,73 @@ function rewriteCssAssetUrls(
   });
 }
 
+function resolvePreviewHtmlTarget(
+  files: WebsiteFileRecord[],
+  selectedFile: WebsiteFileRecord | null
+): WebsiteFileRecord | null {
+  if (
+    selectedFile &&
+    !selectedFile.isDirectory &&
+    (selectedFile.name.toLowerCase().endsWith('.html') || selectedFile.name.toLowerCase().endsWith('.htm'))
+  ) {
+    return selectedFile;
+  }
+  return (
+    files.find((f) => !f.isDirectory && f.path.toLowerCase() === 'index.html') ||
+    files.find(
+      (f) => !f.isDirectory && (f.name.toLowerCase().endsWith('.html') || f.name.toLowerCase().endsWith('.htm'))
+    ) ||
+    null
+  );
+}
+
+function escapePreviewHtml(value: string): string {
+  return value
+    .replace(/&/g, '&amp;')
+    .replace(/</g, '&lt;')
+    .replace(/>/g, '&gt;')
+    .replace(/"/g, '&quot;')
+    .replace(/'/g, '&#39;');
+}
+
 function buildDraftPreviewHtml(
   files: WebsiteFileRecord[],
-  draftContents: Record<string, string>,
+  contentOverrides: Record<string, string>,
   selectedFile: WebsiteFileRecord | null
 ): string {
   const fileMap = new Map<string, string>();
   for (const f of files) {
     if (!f.isDirectory) {
-      fileMap.set(f.path.toLowerCase(), draftContents[f.id] ?? f.content);
+      fileMap.set(f.path.toLowerCase(), contentOverrides[f.id] ?? f.content);
     }
   }
 
-  const targetHtmlFile =
-    selectedFile &&
-    !selectedFile.isDirectory &&
-    (selectedFile.name.toLowerCase().endsWith('.html') || selectedFile.name.toLowerCase().endsWith('.htm'))
-      ? selectedFile
-      : files.find((f) => !f.isDirectory && f.path.toLowerCase() === 'index.html') ||
-        files.find(
-          (f) => !f.isDirectory && (f.name.toLowerCase().endsWith('.html') || f.name.toLowerCase().endsWith('.htm'))
-        );
+  const targetHtmlFile = resolvePreviewHtmlTarget(files, selectedFile);
 
   if (!targetHtmlFile) {
+    const hasFrameworkFiles = files.some((f) =>
+      /^(?:package\.json|next\.config\.|vite\.config\.|nuxt\.config\.|svelte\.config\.|app\/page\.|src\/app\/page\.)/i.test(
+        f.path.replace(/^\/+/, '')
+      )
+    );
+    if (hasFrameworkFiles) {
+      return '<!doctype html><html><body style="font-family:system-ui,-apple-system,sans-serif;background:#f8fafc;color:#0f172a;padding:28px;margin:0"><div style="max-width:520px;margin:24px auto;background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:24px"><h3 style="margin:0 0 8px;font-size:17px">Framework App (Vercel / GitHub Build)</h3><p style="margin:0 0 10px;font-size:13.5px;color:#475569;line-height:1.55">This repository uses a compiled framework (such as Next.js, React, or Vite) with no static root <code>index.html</code>.</p><p style="margin:0;font-size:13px;color:#64748b;line-height:1.5">Vercel builds and serves the live app from your GitHub branch. Set <strong>Hosting Provider</strong> to <strong>Vercel</strong> and enter your <code>https://...vercel.app/</code> URL in <strong>Overview</strong>, then use <strong>Open Live Site</strong> above.</p></div></body></html>';
+    }
     return '<!doctype html><html><body style="font-family:system-ui;padding:32px;color:#475569"><h3>No HTML Entry File</h3><p>Create or upload an <code>index.html</code> file to preview this website live.</p></body></html>';
   }
 
-  let html = draftContents[targetHtmlFile.id] ?? targetHtmlFile.content;
+  if (targetHtmlFile.contentOmitted && contentOverrides[targetHtmlFile.id] === undefined) {
+    return `<!doctype html><html><body style="font-family:system-ui;padding:32px;color:#475569"><h3>Loading Preview…</h3><p>Fetching <code>${escapePreviewHtml(targetHtmlFile.path)}</code> and linked assets.</p></body></html>`;
+  }
+
+  let html = contentOverrides[targetHtmlFile.id] ?? targetHtmlFile.content;
+
+  const unbuiltEntryMatch = html.match(
+    /<script\b[^>]*src=["']((?!https?:\/\/|\/\/|data:|blob:)[^"']+\.(?:tsx|jsx|ts)(?:[?#][^"']*)?)["'][^>]*>/i
+  );
+  if (unbuiltEntryMatch?.[1]) {
+    return `<!doctype html><html><body style="font-family:system-ui,-apple-system,sans-serif;background:#f8fafc;color:#0f172a;padding:28px;margin:0"><div style="max-width:520px;margin:24px auto;background:#fff;border:1px solid #e2e8f0;border-radius:12px;padding:24px"><p style="display:inline-block;margin:0 0 10px;padding:3px 10px;border-radius:999px;background:#fef3c7;border:1px solid #fde68a;color:#b45309;font-size:11px;font-weight:700;text-transform:uppercase;letter-spacing:.05em">Uncompiled Source Repository</p><h3 style="margin:0 0 8px;font-size:18px">Build Output Required for Live Preview</h3><p style="margin:0 0 10px;font-size:14px;color:#475569;line-height:1.55"><code>${escapePreviewHtml(targetHtmlFile.path)}</code> references an uncompiled source entry (<code>${escapePreviewHtml(unbuiltEntryMatch[1])}</code>). Browsers cannot execute raw TypeScript or JSX modules directly inside a static preview.</p><p style="margin:0;font-size:13px;color:#64748b;line-height:1.5">Upload your compiled <code>dist/</code> bundle or static HTML, CSS, and JavaScript files to preview this site live.</p></div></body></html>`;
+  }
 
   // Inline local <link rel="stylesheet" href="..."> and rewrite CSS url(...) assets
   html = html.replace(
@@ -158,12 +208,14 @@ function buildDraftPreviewHtml(
 
   // Inline local <script src="..."> from workspace draft files
   html = html.replace(
-    /<script\b[^>]*src=["']([^"'?#]+\.(?:js|mjs)(?:[?#][^"']*)?)["'][^>]*>\s*<\/script>/gi,
-    (match, relPath: string) => {
+    /<script\b([^>]*)src=["']([^"'?#]+\.(?:js|mjs)(?:[?#][^"']*)?)["'][^>]*>\s*<\/script>/gi,
+    (match, attrs: string, relPath: string) => {
       const resolved = resolveWorkspaceAssetPath(targetHtmlFile.path, relPath);
       if (!resolved) return match;
       const js = fileMap.get(resolved);
-      return js !== undefined ? `<script>\n${js}\n</script>` : match;
+      if (js === undefined) return match;
+      const isModule = /\btype\s*=\s*["']?module["']?/i.test(attrs);
+      return isModule ? `<script type="module">\n${js}\n</script>` : `<script>\n${js}\n</script>`;
     }
   );
 
@@ -276,9 +328,9 @@ export function WebsiteDetailPage() {
   const { id } = useParams<{ id: string }>();
   const { isAdmin, isAdminOrStaff, getAuthToken } = useAuth();
 
-  const [activeTab, setActiveTab] = useState<'overview' | 'editor' | 'github' | 'publishing' | 'access'>(
-    'overview'
-  );
+  const [activeTab, setActiveTab] = useState<
+    'overview' | 'editor' | 'databases' | 'github' | 'publishing' | 'access' | 'secrets'
+  >('overview');
   const [detail, setDetail] = useState<WebsiteDetailResponse | null>(null);
   const [clients, setClients] = useState<ClientRecord[]>([]);
   const [files, setFiles] = useState<WebsiteFileRecord[]>([]);
@@ -294,7 +346,20 @@ export function WebsiteDetailPage() {
   const [siteLiveUrl, setSiteLiveUrl] = useState('');
   const [siteStatus, setSiteStatus] = useState('pending');
   const [siteClientId, setSiteClientId] = useState('');
+  const [siteCategory, setSiteCategory] = useState('business');
+  const [siteHostingProvider, setSiteHostingProvider] = useState('managed_hosting');
+  const [siteHostingType, setSiteHostingType] = useState('managed');
+  const [siteHostingAccountId, setSiteHostingAccountId] = useState('');
+  const [siteExpiresAt, setSiteExpiresAt] = useState('');
+  const [siteMonitorInterval, setSiteMonitorInterval] = useState('15');
   const [siteDescription, setSiteDescription] = useState('');
+  const [hostingAccounts, setHostingAccounts] = useState<HostingAccountRecord[]>([]);
+  const [maintenanceLogs, setMaintenanceLogs] = useState<WebsiteMaintenanceRecord[]>([]);
+  const [maintTitle, setMaintTitle] = useState('');
+  const [maintCategory, setMaintCategory] = useState<'update' | 'security_patch' | 'performance' | 'content' | 'backup'>('update');
+  const [maintDuration, setMaintDuration] = useState('30');
+  const [maintNotes, setMaintNotes] = useState('');
+  const [savingMaint, setSavingMaint] = useState(false);
   const [savingOverview, setSavingOverview] = useState(false);
   const [uptimeTargetUrl, setUptimeTargetUrl] = useState<string | null>(null);
   const [uptimeChecks, setUptimeChecks] = useState<UptimeCheckRecord[]>([]);
@@ -312,8 +377,11 @@ export function WebsiteDetailPage() {
   const [renameTargetPath, setRenameTargetPath] = useState('');
   const [showPreview, setShowPreview] = useState(false);
   const [previewViewport, setPreviewViewport] = useState<'desktop' | 'mobile'>('desktop');
+  const [previewNonce, setPreviewNonce] = useState(0);
+  const [loadingPreviewAssets, setLoadingPreviewAssets] = useState(false);
   const [isDraggingFiles, setIsDraggingFiles] = useState(false);
   const [importingFiles, setImportingFiles] = useState(false);
+  const [exportingZip, setExportingZip] = useState(false);
   const [showUrlImportModal, setShowUrlImportModal] = useState(false);
   const [importUrlInput, setImportUrlInput] = useState('');
   const [importMaxPages, setImportMaxPages] = useState<number>(10);
@@ -341,14 +409,22 @@ export function WebsiteDetailPage() {
   const [defaultBranch, setDefaultBranch] = useState('main');
   const [commitMessage, setCommitMessage] = useState('');
   const [ghBusy, setGhBusy] = useState(false);
+  const [ghProgressText, setGhProgressText] = useState<string | null>(null);
+  const [webhookBusy, setWebhookBusy] = useState(false);
+  const [generatedWebhookInfo, setGeneratedWebhookInfo] = useState<{
+    webhookUrl: string;
+    webhookSecret: string;
+  } | null>(null);
+  const [loadedFileContents, setLoadedFileContents] = useState<Record<string, string>>({});
+  const [loadingFileContentId, setLoadingFileContentId] = useState<string | null>(null);
   const [ghTokenInput, setGhTokenInput] = useState('');
   const [showGhTokenForm, setShowGhTokenForm] = useState(false);
   const [ghAuthFallbackUrl, setGhAuthFallbackUrl] = useState<string | null>(null);
 
   // Publishing, Rollback & Domain DNS state
-  const [pubProvider, setPubProvider] = useState<'managed_hosting' | 'github_pages' | 'custom_domain' | 'other'>(
-    'managed_hosting'
-  );
+  const [pubProvider, setPubProvider] = useState<
+    'managed_hosting' | 'github_pages' | 'vercel' | 'custom_domain' | 'other'
+  >('managed_hosting');
   const [pubBranch, setPubBranch] = useState('main');
   const [pubCustomDomain, setPubCustomDomain] = useState('');
   const [pubAutoDeploy, setPubAutoDeploy] = useState(false);
@@ -359,11 +435,14 @@ export function WebsiteDetailPage() {
   const [verifyingDns, setVerifyingDns] = useState(false);
   const [dnsCheckResult, setDnsCheckResult] = useState<{
     verified: boolean;
+    propagationStatus?: DomainPropagationStatus;
     hostname: string;
     targetHost: string;
+    acceptedTargets?: string[];
     cnameRecords: string[];
     aRecords: string[];
     message: string;
+    checkedAt?: string;
   } | null>(null);
 
   // Collaborators & Client Permissions state
@@ -379,57 +458,113 @@ export function WebsiteDetailPage() {
     emailSent: boolean;
     emailNotice?: string;
   } | null>(null);
+  const [guardianStatus, setGuardianStatus] = useState<WebsiteGuardianStatusResponse | null>(null);
+  const [guardianBusy, setGuardianBusy] = useState(false);
+  const [quarantineBusy, setQuarantineBusy] = useState(false);
+  const [restoreBusy, setRestoreBusy] = useState(false);
+  const [baselineBusy, setBaselineBusy] = useState(false);
+
+  const applyWebsiteDetail = useCallback((siteRes: WebsiteDetailResponse) => {
+    setDetail(siteRes);
+    setCanEditFiles(siteRes.canEditFiles);
+    setSiteName(siteRes.website.name);
+    setSiteDomain(siteRes.website.domain || '');
+    setSiteLiveUrl(siteRes.website.liveUrl || '');
+    setSiteStatus(siteRes.website.status);
+    setSiteClientId(siteRes.website.clientId || '');
+    setSiteCategory(siteRes.website.category || 'business');
+    setSiteHostingProvider(siteRes.website.hostingProvider || 'managed_hosting');
+    setSiteHostingType(siteRes.website.hostingType || 'managed');
+    setSiteHostingAccountId(siteRes.website.hostingAccountId || '');
+    setSiteExpiresAt(siteRes.website.expiresAt ? siteRes.website.expiresAt.slice(0, 10) : '');
+    setSiteMonitorInterval(String(siteRes.website.monitoringIntervalMinutes ?? 15));
+    setSiteDescription(siteRes.website.description || '');
+    setClientCanEdit(Boolean(siteRes.website.clientCanEdit));
+    setClientCanInviteCollaborators(Boolean(siteRes.website.clientCanInviteCollaborators));
+
+    if (siteRes.repository) {
+      setOwnershipMode(siteRes.repository.ownershipMode);
+      setRepoOwner(siteRes.repository.repoOwner);
+      setRepoName(siteRes.repository.repoName);
+      setDefaultBranch(siteRes.repository.defaultBranch);
+    }
+    if (siteRes.deploymentConfig) {
+      setPubProvider(siteRes.deploymentConfig.provider);
+      setPubBranch(siteRes.deploymentConfig.branch);
+      setPubCustomDomain(siteRes.deploymentConfig.customDomain || '');
+      setPubAutoDeploy(siteRes.deploymentConfig.autoDeploy);
+    } else if (
+      siteRes.website.hostingProvider === 'managed_hosting' ||
+      siteRes.website.hostingProvider === 'github_pages' ||
+      siteRes.website.hostingProvider === 'vercel' ||
+      siteRes.website.hostingProvider === 'custom_domain' ||
+      siteRes.website.hostingProvider === 'other'
+    ) {
+      setPubProvider(siteRes.website.hostingProvider);
+    }
+  }, []);
 
   const loadWebsite = useCallback(async () => {
     if (!id) return;
     setError(null);
+
+    // Instant Stale-While-Revalidate hydration from local cache when revisiting a site
+    const cachedDetail = readApiCache<WebsiteDetailResponse>(`/api/websites/${id}`);
+    if (cachedDetail) {
+      applyWebsiteDetail(cachedDetail);
+      setLoading(false);
+    }
+    const cachedFiles = readApiCache<{ canEditFiles: boolean; files: WebsiteFileRecord[] }>(
+      `/api/websites/${id}/files`
+    );
+    if (cachedFiles) {
+      setCanEditFiles(cachedFiles.canEditFiles);
+      setFiles(cachedFiles.files);
+      const firstCodeFile = cachedFiles.files.find((f) => !f.isDirectory);
+      if (firstCodeFile) {
+        setOpenFileIds((prev) => (prev.length > 0 ? prev : [firstCodeFile.id]));
+        setSelectedFileId((prev) => prev || firstCodeFile.id);
+      }
+      setFilesLoading(false);
+    }
+    const cachedGh = readApiCache<GitHubStatus>('/api/github/status');
+    if (cachedGh) setGhStatus(cachedGh);
+    const cachedUptime = readApiCache<{
+      targetUrl: string | null;
+      latest: UptimeCheckRecord | null;
+      checks: UptimeCheckRecord[];
+    }>(`/api/websites/${id}/uptime`);
+    if (cachedUptime) {
+      setUptimeTargetUrl(cachedUptime.targetUrl);
+      setUptimeChecks(cachedUptime.checks);
+    }
+    if (isAdminOrStaff) {
+      const cachedClients = readApiCache<ClientRecord[]>('/api/clients');
+      if (cachedClients) setClients(cachedClients);
+    }
+
     try {
       const siteRes = await apiRequest<WebsiteDetailResponse>(`/api/websites/${id}`);
-
-      setDetail(siteRes);
-      setCanEditFiles(siteRes.canEditFiles);
-      setSiteName(siteRes.website.name);
-      setSiteDomain(siteRes.website.domain || '');
-      setSiteLiveUrl(siteRes.website.liveUrl || '');
-      setSiteStatus(siteRes.website.status);
-      setSiteClientId(siteRes.website.clientId || '');
-      setSiteDescription(siteRes.website.description || '');
-      setClientCanEdit(Boolean(siteRes.website.clientCanEdit));
-      setClientCanInviteCollaborators(Boolean(siteRes.website.clientCanInviteCollaborators));
-
-      if (siteRes.repository) {
-        setOwnershipMode(siteRes.repository.ownershipMode);
-        setRepoOwner(siteRes.repository.repoOwner);
-        setRepoName(siteRes.repository.repoName);
-        setDefaultBranch(siteRes.repository.defaultBranch);
-      }
-      if (siteRes.deploymentConfig) {
-        setPubProvider(siteRes.deploymentConfig.provider);
-        setPubBranch(siteRes.deploymentConfig.branch);
-        setPubCustomDomain(siteRes.deploymentConfig.customDomain || '');
-        setPubAutoDeploy(siteRes.deploymentConfig.autoDeploy);
-      } else if (
-        siteRes.website.hostingProvider === 'managed_hosting' ||
-        siteRes.website.hostingProvider === 'github_pages' ||
-        siteRes.website.hostingProvider === 'custom_domain' ||
-        siteRes.website.hostingProvider === 'other'
-      ) {
-        setPubProvider(siteRes.website.hostingProvider);
-      }
+      applyWebsiteDetail(siteRes);
 
       // Render workspace immediately once primary site detail is ready
       setLoading(false);
 
       // Load secondary workspace data non-blockingly so slow/failing sub-calls never freeze the page
-      setFilesLoading(true);
-      const [filesSettled, githubSettled, uptimeSettled, clientsSettled] = await Promise.allSettled([
-        apiRequest<{ canEditFiles: boolean; files: WebsiteFileRecord[] }>(`/api/websites/${id}/files`),
-        apiRequest<GitHubStatus>('/api/github/status'),
-        apiRequest<{ targetUrl: string | null; latest: UptimeCheckRecord | null; checks: UptimeCheckRecord[] }>(
-          `/api/websites/${id}/uptime`
-        ),
-        isAdminOrStaff ? apiRequest<ClientRecord[]>('/api/clients') : Promise.resolve([] as ClientRecord[]),
-      ]);
+      if (!cachedFiles) setFilesLoading(true);
+      const [filesSettled, githubSettled, uptimeSettled, clientsSettled, maintSettled, hostingSettled] =
+        await Promise.allSettled([
+          apiRequest<{ canEditFiles: boolean; files: WebsiteFileRecord[] }>(`/api/websites/${id}/files`),
+          apiRequest<GitHubStatus>('/api/github/status'),
+          apiRequest<{ targetUrl: string | null; latest: UptimeCheckRecord | null; checks: UptimeCheckRecord[] }>(
+            `/api/websites/${id}/uptime`
+          ),
+          isAdminOrStaff ? apiRequest<ClientRecord[]>('/api/clients') : Promise.resolve([] as ClientRecord[]),
+          apiRequest<WebsiteMaintenanceRecord[]>(`/api/websites/${id}/maintenance`),
+          isAdminOrStaff
+            ? apiRequest<HostingAccountRecord[]>('/api/hosting/accounts')
+            : Promise.resolve([] as HostingAccountRecord[]),
+        ]);
 
       if (filesSettled.status === 'fulfilled') {
         const filesRes = filesSettled.value;
@@ -453,12 +588,20 @@ export function WebsiteDetailPage() {
       if (clientsSettled.status === 'fulfilled' && isAdminOrStaff) {
         setClients(clientsSettled.value);
       }
+      if (maintSettled.status === 'fulfilled') {
+        setMaintenanceLogs(maintSettled.value);
+      }
+      if (hostingSettled.status === 'fulfilled' && isAdminOrStaff) {
+        setHostingAccounts(hostingSettled.value);
+      }
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Failed to load website workspace.');
+      if (!cachedDetail) {
+        setError(err instanceof Error ? err.message : 'Failed to load website workspace.');
+      }
       setLoading(false);
       setFilesLoading(false);
     }
-  }, [id, isAdminOrStaff]);
+  }, [id, isAdminOrStaff, applyWebsiteDetail]);
 
   useEffect(() => {
     loadWebsite();
@@ -510,12 +653,123 @@ export function WebsiteDetailPage() {
   );
 
   const activeContent = selectedFile
-    ? draftContents[selectedFile.id] ?? selectedFile.content
+    ? draftContents[selectedFile.id] ?? loadedFileContents[selectedFile.id] ?? selectedFile.content
     : '';
 
   const isSelectedDirty = selectedFile
-    ? draftContents[selectedFile.id] !== undefined && draftContents[selectedFile.id] !== selectedFile.content
+    ? draftContents[selectedFile.id] !== undefined &&
+      draftContents[selectedFile.id] !== (loadedFileContents[selectedFile.id] ?? selectedFile.content)
     : false;
+
+  useEffect(() => {
+    if (!id || !selectedFile) return;
+    if (!selectedFile.contentOmitted) return;
+    if (
+      loadedFileContents[selectedFile.id] !== undefined ||
+      draftContents[selectedFile.id] !== undefined
+    ) {
+      return;
+    }
+
+    let cancelled = false;
+    setLoadingFileContentId(selectedFile.id);
+    apiRequest<WebsiteFileRecord>(`/api/websites/${id}/files/${selectedFile.id}`, {
+      timeoutMs: 25_000,
+    })
+      .then((fullFile) => {
+        if (cancelled) return;
+        setLoadedFileContents((prev) => ({ ...prev, [fullFile.id]: fullFile.content }));
+      })
+      .catch(() => {
+        // Ignore transient preview load errors; download button remains available
+      })
+      .finally(() => {
+        if (!cancelled) {
+          setLoadingFileContentId((prev) => (prev === selectedFile.id ? null : prev));
+        }
+      });
+
+    return () => {
+      cancelled = true;
+    };
+  }, [id, selectedFile, loadedFileContents, draftContents]);
+
+  // Automatically hydrate omitted large HTML/CSS/JS/image files needed by Live Preview
+  useEffect(() => {
+    if (!id || !showPreview || files.length === 0) return;
+
+    const targetHtmlFile = resolvePreviewHtmlTarget(files, selectedFile);
+    if (!targetHtmlFile) return;
+
+    const candidateFiles: WebsiteFileRecord[] = [];
+    const seenIds = new Set<string>();
+    const enqueueIfOmitted = (f: WebsiteFileRecord | undefined | null) => {
+      if (!f || f.isDirectory || !f.contentOmitted || seenIds.has(f.id)) return;
+      if (loadedFileContents[f.id] !== undefined || draftContents[f.id] !== undefined) return;
+      seenIds.add(f.id);
+      candidateFiles.push(f);
+    };
+
+    enqueueIfOmitted(targetHtmlFile);
+
+    const htmlText =
+      draftContents[targetHtmlFile.id] ?? loadedFileContents[targetHtmlFile.id] ?? targetHtmlFile.content;
+    if (htmlText) {
+      const fileByLowerPath = new Map<string, WebsiteFileRecord>();
+      for (const f of files) {
+        if (!f.isDirectory) {
+          fileByLowerPath.set(f.path.toLowerCase(), f);
+        }
+      }
+
+      const attrRegex = /(?:src|href|poster)=["']([^"']+)["']/gi;
+      let m: RegExpExecArray | null;
+      while ((m = attrRegex.exec(htmlText)) !== null) {
+        const resolved = resolveWorkspaceAssetPath(targetHtmlFile.path, m[1]);
+        if (resolved) enqueueIfOmitted(fileByLowerPath.get(resolved));
+      }
+
+      const cssUrlRegex = /url\(\s*['"]?([^)'"]+)['"]?\s*\)/gi;
+      while ((m = cssUrlRegex.exec(htmlText)) !== null) {
+        const resolved = resolveWorkspaceAssetPath(targetHtmlFile.path, m[1]);
+        if (resolved) enqueueIfOmitted(fileByLowerPath.get(resolved));
+      }
+    }
+
+    if (candidateFiles.length === 0) return;
+
+    let cancelled = false;
+    setLoadingPreviewAssets(true);
+    const toFetch = candidateFiles.slice(0, 16);
+
+    (async () => {
+      const fetched: Record<string, string> = {};
+      for (let i = 0; i < toFetch.length; i += 4) {
+        if (cancelled) return;
+        const batch = toFetch.slice(i, i + 4);
+        const results = await Promise.allSettled(
+          batch.map((f) =>
+            apiRequest<WebsiteFileRecord>(`/api/websites/${id}/files/${f.id}`, { timeoutMs: 25_000 })
+          )
+        );
+        for (const r of results) {
+          if (r.status === 'fulfilled') {
+            fetched[r.value.id] = r.value.content;
+          }
+        }
+      }
+      if (!cancelled) {
+        if (Object.keys(fetched).length > 0) {
+          setLoadedFileContents((prev) => ({ ...prev, ...fetched }));
+        }
+        setLoadingPreviewAssets(false);
+      }
+    })();
+
+    return () => {
+      cancelled = true;
+    };
+  }, [id, showPreview, files, selectedFile, loadedFileContents, draftContents]);
 
   const filteredFiles = useMemo(() => {
     const q = fileSearch.trim().toLowerCase();
@@ -542,12 +796,29 @@ export function WebsiteDetailPage() {
     }
   };
 
+  const applySyncFeedback = useCallback(
+    (baseMessage: string, sync?: SourceSyncResult) => {
+      if (!sync || sync.status === 'skipped' || !sync.attempted) {
+        setNotice(baseMessage);
+        return;
+      }
+      if (sync.status === 'error') {
+        setNotice(baseMessage);
+        setError(sync.message);
+        return;
+      }
+      setNotice(`${baseMessage} ${sync.message}`);
+    },
+    []
+  );
+
   const handleSaveFile = useCallback(async () => {
     if (!id || !selectedFile || !canEditFiles) return;
     setSavingFile(true);
     setError(null);
     try {
-      const contentToSave = draftContents[selectedFile.id] ?? selectedFile.content;
+      const contentToSave =
+        draftContents[selectedFile.id] ?? loadedFileContents[selectedFile.id] ?? selectedFile.content;
       const updated = await apiRequest<WebsiteFileRecord>(
         `/api/websites/${id}/files/${selectedFile.id}`,
         {
@@ -561,13 +832,13 @@ export function WebsiteDetailPage() {
         delete copy[selectedFile.id];
         return copy;
       });
-      setNotice(`Saved draft changes to ${updated.path} (not yet published).`);
+      applySyncFeedback(`Saved draft changes to ${updated.path}.`, updated.sourceSync);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to save file.');
     } finally {
       setSavingFile(false);
     }
-  }, [id, selectedFile, canEditFiles, draftContents]);
+  }, [id, selectedFile, canEditFiles, draftContents, loadedFileContents, applySyncFeedback]);
 
   useEffect(() => {
     const onKeyDown = (e: KeyboardEvent) => {
@@ -598,6 +869,7 @@ export function WebsiteDetailPage() {
         setOpenFileIds((prev) => [...prev, created.id]);
         setSelectedFileId(created.id);
       }
+      applySyncFeedback(`Created ${created.path}.`, created.sourceSync);
       setNewItemMode(null);
       setNewItemPath('');
     } catch (err) {
@@ -610,6 +882,8 @@ export function WebsiteDetailPage() {
     if (!id || !renamingFile || !renameTargetPath.trim()) return;
     setError(null);
     try {
+      const oldPath = renamingFile.path;
+      const wasDir = renamingFile.isDirectory;
       const updated = await apiRequest<WebsiteFileRecord>(
         `/api/websites/${id}/files/${renamingFile.id}/rename`,
         {
@@ -617,7 +891,20 @@ export function WebsiteDetailPage() {
           body: JSON.stringify({ newPath: renameTargetPath.trim() }),
         }
       );
-      setFiles((prev) => prev.map((f) => (f.id === updated.id ? updated : f)));
+      setFiles((prev) =>
+        prev.map((f) => {
+          if (f.id === updated.id) return updated;
+          if (wasDir && f.path.startsWith(`${oldPath}/`)) {
+            return {
+              ...f,
+              path: `${updated.path}${f.path.slice(oldPath.length)}`,
+              isPublished: false,
+            };
+          }
+          return f;
+        })
+      );
+      applySyncFeedback(`Renamed ${oldPath} to ${updated.path}.`, updated.sourceSync);
       setRenamingFile(null);
       setRenameTargetPath('');
     } catch (err) {
@@ -629,10 +916,14 @@ export function WebsiteDetailPage() {
     if (!id) return;
     setError(null);
     try {
-      await apiRequest(`/api/websites/${id}/files/${file.id}`, { method: 'DELETE' });
+      const res = await apiRequest<{ ok: boolean; sourceSync?: SourceSyncResult }>(
+        `/api/websites/${id}/files/${file.id}`,
+        { method: 'DELETE' }
+      );
       setFiles((prev) => prev.filter((f) => f.id !== file.id && !f.path.startsWith(`${file.path}/`)));
       setOpenFileIds((prev) => prev.filter((fid) => fid !== file.id));
       if (selectedFileId === file.id) setSelectedFileId(null);
+      applySyncFeedback(`Deleted ${file.path}.`, res.sourceSync);
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to delete file.');
     }
@@ -650,15 +941,20 @@ export function WebsiteDetailPage() {
         reader.onerror = () => reject(new Error('Failed to read ZIP file.'));
         reader.readAsDataURL(zipFile);
       });
-      const res = await apiRequest<{ importedCount: number; skipped: string[] }>(
-        `/api/websites/${id}/files/import-zip`,
-        {
-          method: 'POST',
-          body: JSON.stringify({ filename: zipFile.name, base64: dataUrl }),
-        }
-      );
+      const res = await apiRequest<{
+        importedCount: number;
+        skipped: string[];
+        sourceSync?: SourceSyncResult;
+      }>(`/api/websites/${id}/files/import-zip`, {
+        method: 'POST',
+        timeoutMs: 60_000,
+        body: JSON.stringify({ filename: zipFile.name, base64: dataUrl }),
+      });
       const skipMsg = res.skipped.length > 0 ? ` (${res.skipped.length} unsupported/skipped)` : '';
-      setNotice(`Imported ${res.importedCount} file(s) from ${zipFile.name}${skipMsg}.`);
+      applySyncFeedback(
+        `Imported ${res.importedCount} file(s) from ${zipFile.name}${skipMsg}.`,
+        res.sourceSync
+      );
       await loadWebsite();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'ZIP import failed.');
@@ -674,6 +970,7 @@ export function WebsiteDetailPage() {
     setNotice(null);
     try {
       let uploadedCount = 0;
+      let lastSync: SourceSyncResult | undefined;
       const errors: string[] = [];
       for (const file of Array.from(fileList)) {
         if (file.name.toLowerCase().endsWith('.zip')) {
@@ -692,6 +989,7 @@ export function WebsiteDetailPage() {
               overwrite: true,
             }),
           });
+          if (created.sourceSync) lastSync = created.sourceSync;
           setFiles((prev) =>
             prev.some((f) => f.id === created.id)
               ? prev.map((f) => (f.id === created.id ? created : f))
@@ -705,7 +1003,10 @@ export function WebsiteDetailPage() {
         }
       }
       if (uploadedCount > 0) {
-        setNotice(`Uploaded ${uploadedCount} file(s).${errors.length > 0 ? ` Skipped: ${errors.join('; ')}` : ''}`);
+        applySyncFeedback(
+          `Uploaded ${uploadedCount} file(s).${errors.length > 0 ? ` Skipped: ${errors.join('; ')}` : ''}`,
+          lastSync
+        );
       } else if (errors.length > 0) {
         setError(errors.join('; '));
       }
@@ -736,7 +1037,10 @@ export function WebsiteDetailPage() {
         delete copy[selectedFile.id];
         return copy;
       });
-      setNotice(`Replaced ${updated.path}. Click Live Preview to verify or Publish Now when ready.`);
+      applySyncFeedback(
+        `Replaced ${updated.path}. Click Live Preview to verify or Publish Now when ready.`,
+        updated.sourceSync
+      );
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Failed to replace file.');
     } finally {
@@ -791,8 +1095,10 @@ export function WebsiteDetailPage() {
         detectedStack: string[];
         finalEntryUrl: string;
         skipped: string[];
+        sourceSync?: SourceSyncResult;
       }>(`/api/websites/${id}/files/import-url`, {
         method: 'POST',
+        timeoutMs: 90_000,
         body: JSON.stringify({
           url: importUrlInput.trim(),
           maxPages: importMaxPages,
@@ -800,8 +1106,9 @@ export function WebsiteDetailPage() {
         }),
       });
       setUrlImportSummary(res);
-      setNotice(
-        `Imported ${res.importedCount} files (${res.pagesImported} pages, ${res.assetsImported} assets) from ${res.finalEntryUrl}.`
+      applySyncFeedback(
+        `Imported ${res.importedCount} files (${res.pagesImported} pages, ${res.assetsImported} assets) from ${res.finalEntryUrl}.`,
+        res.sourceSync
       );
       await loadWebsite();
     } catch (err) {
@@ -811,51 +1118,79 @@ export function WebsiteDetailPage() {
     }
   };
 
-  const handleDownloadFile = async (file: WebsiteFileRecord) => {
-    if (!id) return;
+  const buildDownloadHeaders = async (): Promise<Record<string, string>> => {
     const token = await getAuthToken();
-    const res = await fetch(`/api/websites/${id}/files/${file.id}/download`, {
-      headers: token ? { Authorization: `Bearer ${token}` } : {},
-    });
-    if (!res.ok) return;
-    const blob = await res.blob();
+    const workspaceId = getActiveWorkspaceId();
+    const headers: Record<string, string> = {
+      'X-Requested-With': 'XMLHttpRequest',
+    };
+    if (token) headers.Authorization = `Bearer ${token}`;
+    if (workspaceId) headers['X-Workspace-Id'] = workspaceId;
+    return headers;
+  };
+
+  const triggerBlobDownload = (blob: Blob, filename: string) => {
     const url = URL.createObjectURL(blob);
     const a = document.createElement('a');
     a.href = url;
-    a.download = file.name;
+    a.download = filename;
     document.body.appendChild(a);
     a.click();
     a.remove();
-    URL.revokeObjectURL(url);
+    // Keep blob URL alive briefly so mobile Chrome / download managers finish reading it
+    window.setTimeout(() => URL.revokeObjectURL(url), 60_000);
+  };
+
+  const handleDownloadFile = async (file: WebsiteFileRecord) => {
+    if (!id) return;
+    setError(null);
+    try {
+      const headers = await buildDownloadHeaders();
+      const res = await fetch(`/api/websites/${id}/files/${file.id}/download`, {
+        credentials: 'same-origin',
+        headers,
+      });
+      if (!res.ok) {
+        const errPayload = await res.json().catch(() => null);
+        throw new Error(errPayload?.error || `Failed to download ${file.name}.`);
+      }
+      const blob = await res.blob();
+      triggerBlobDownload(blob, file.name);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'File download failed.');
+    }
   };
 
   const handleExportZip = async () => {
-    if (!id) return;
+    if (!id || exportingZip) return;
+    setExportingZip(true);
     setError(null);
     setNotice(null);
     try {
-      const token = await getAuthToken();
+      const headers = await buildDownloadHeaders();
       const res = await fetch(`/api/websites/${id}/files/export-zip`, {
-        headers: token ? { Authorization: `Bearer ${token}` } : {},
+        credentials: 'same-origin',
+        headers,
       });
-      if (!res.ok) throw new Error('Failed to export website ZIP.');
+      if (!res.ok) {
+        const errPayload = await res.json().catch(() => null);
+        throw new Error(errPayload?.error || `Failed to export website ZIP (${res.status}).`);
+      }
       const blob = await res.blob();
-      const url = URL.createObjectURL(blob);
-      const a = document.createElement('a');
-      a.href = url;
+      if (blob.size === 0) {
+        throw new Error('Exported ZIP archive was empty.');
+      }
       const slug =
         (detail?.website.name || 'website')
           .toLowerCase()
           .replace(/[^a-z0-9]+/g, '-')
           .replace(/^-|-$/g, '') || 'website';
-      a.download = `${slug}-source.zip`;
-      document.body.appendChild(a);
-      a.click();
-      a.remove();
-      URL.revokeObjectURL(url);
+      triggerBlobDownload(blob, `${slug}-source.zip`);
       setNotice('Website source archive (.zip) downloaded.');
     } catch (err) {
       setError(err instanceof Error ? err.message : 'ZIP export failed.');
+    } finally {
+      setExportingZip(false);
     }
   };
 
@@ -874,6 +1209,12 @@ export function WebsiteDetailPage() {
           liveUrl: siteLiveUrl,
           status: siteStatus,
           clientId: siteClientId || null,
+          category: siteCategory,
+          hostingProvider: siteHostingProvider,
+          hostingType: siteHostingType,
+          hostingAccountId: siteHostingAccountId || null,
+          expiresAt: siteExpiresAt || null,
+          monitoringIntervalMinutes: Number(siteMonitorInterval || 15),
           description: siteDescription,
         }),
       });
@@ -883,6 +1224,32 @@ export function WebsiteDetailPage() {
       setError(err instanceof Error ? err.message : 'Failed to update website.');
     } finally {
       setSavingOverview(false);
+    }
+  };
+
+  const handleLogMaintenance = async (e: React.FormEvent) => {
+    e.preventDefault();
+    if (!id || !maintTitle.trim() || !maintNotes.trim()) return;
+    setSavingMaint(true);
+    setError(null);
+    try {
+      const created = await apiRequest<WebsiteMaintenanceRecord>(`/api/websites/${id}/maintenance`, {
+        method: 'POST',
+        body: JSON.stringify({
+          title: maintTitle,
+          category: maintCategory,
+          durationMinutes: Number(maintDuration || 30),
+          notes: maintNotes,
+        }),
+      });
+      setMaintenanceLogs((prev) => [created, ...prev]);
+      setMaintTitle('');
+      setMaintNotes('');
+      setNotice('Maintenance record logged.');
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to log maintenance.');
+    } finally {
+      setSavingMaint(false);
     }
   };
 
@@ -980,14 +1347,62 @@ export function WebsiteDetailPage() {
   const handlePullFromGitHub = async () => {
     if (!id) return;
     setGhBusy(true);
+    setGhProgressText('Connecting to GitHub...');
     setError(null);
     setNotice(null);
     try {
-      const res = await apiRequest<{ importedCount: number; commitSha: string }>(
-        `/api/websites/${id}/repository/pull`,
-        { method: 'POST' }
+      type PullJobResponse = {
+        status?: 'running' | 'completed' | 'failed';
+        jobId?: string;
+        stage?: string;
+        processedFiles?: number;
+        totalFiles?: number;
+        importedCount?: number;
+        skippedCount?: number;
+        commitSha?: string;
+        branch?: string;
+        error?: string;
+        reconnectRequired?: boolean;
+      };
+
+      let result = await apiRequest<PullJobResponse>(`/api/websites/${id}/repository/pull`, {
+        method: 'POST',
+        timeoutMs: 25_000,
+      });
+
+      const pollDeadline = Date.now() + 180_000;
+      while (result.status === 'running' && result.jobId) {
+        if (Date.now() > pollDeadline) {
+          throw new Error('GitHub pull is still running in the background. Refresh the page in a few moments.');
+        }
+        setGhProgressText(result.stage || 'Pulling repository files...');
+        await new Promise((resolve) => setTimeout(resolve, 1500));
+        result = await apiRequest<PullJobResponse>(
+          `/api/websites/${id}/repository/pull/${result.jobId}`,
+          { method: 'GET', timeoutMs: 15_000, skipCacheFallback: true }
+        );
+      }
+
+      if (result.status === 'failed') {
+        if (result.reconnectRequired) {
+          await loadWebsite();
+        }
+        throw new Error(result.error || 'Pull failed.');
+      }
+
+      const importedCount = result.importedCount ?? 0;
+      const skippedCount = result.skippedCount ?? 0;
+      const shaShort = result.commitSha ? ` · ${result.commitSha.slice(0, 7)}` : '';
+      const branchLabel = result.branch ? ` (${result.branch})` : '';
+      const skipNote =
+        skippedCount > 0
+          ? ` (${skippedCount} file${skippedCount === 1 ? '' : 's'} over 5 MB or ignored skipped)`
+          : '';
+
+      setLoadedFileContents({});
+      setNotice(
+        `Pulled ${importedCount} file${importedCount === 1 ? '' : 's'} from GitHub${branchLabel}${shaShort}${skipNote}.`
       );
-      setNotice(`Pulled ${res.importedCount} files from GitHub (${res.commitSha.slice(0, 7)}).`);
       await loadWebsite();
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
@@ -996,6 +1411,7 @@ export function WebsiteDetailPage() {
       setError(err instanceof Error ? err.message : 'Pull failed.');
     } finally {
       setGhBusy(false);
+      setGhProgressText(null);
     }
   };
 
@@ -1009,11 +1425,12 @@ export function WebsiteDetailPage() {
         `/api/websites/${id}/repository/commit`,
         {
           method: 'POST',
+          timeoutMs: 120_000,
           body: JSON.stringify({ message: commitMessage }),
         }
       );
       setCommitMessage('');
-      setNotice(`Committed ${res.committedFiles} files to GitHub (${res.commitSha.slice(0, 7)}).`);
+      setNotice(`Committed ${res.committedFiles} files to GitHub in 1 commit (${res.commitSha.slice(0, 7)}).`);
       await loadWebsite();
     } catch (err) {
       if (err instanceof ApiError && err.status === 401) {
@@ -1022,6 +1439,53 @@ export function WebsiteDetailPage() {
       setError(err instanceof Error ? err.message : 'Commit failed.');
     } finally {
       setGhBusy(false);
+    }
+  };
+
+  const handleConfigureWebhook = async () => {
+    if (!id) return;
+    setWebhookBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiRequest<{
+        repository: WebsiteRepositoryRecord;
+        webhookUrl: string;
+        webhookSecret: string;
+      }>(`/api/websites/${id}/repository/webhook`, {
+        method: 'POST',
+      });
+      setGeneratedWebhookInfo({
+        webhookUrl: res.webhookUrl,
+        webhookSecret: res.webhookSecret,
+      });
+      setNotice(
+        'GitHub auto-pull webhook enabled. Copy the payload URL and one-time signing secret into your GitHub repository webhook settings.'
+      );
+      await loadWebsite();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to configure auto-pull webhook.');
+    } finally {
+      setWebhookBusy(false);
+    }
+  };
+
+  const handleDisableWebhook = async () => {
+    if (!id) return;
+    setWebhookBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await apiRequest(`/api/websites/${id}/repository/webhook`, {
+        method: 'DELETE',
+      });
+      setGeneratedWebhookInfo(null);
+      setNotice('GitHub auto-pull webhook disabled.');
+      await loadWebsite();
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to disable auto-pull webhook.');
+    } finally {
+      setWebhookBusy(false);
     }
   };
 
@@ -1053,8 +1517,15 @@ export function WebsiteDetailPage() {
     setError(null);
     setNotice(null);
     try {
-      const res = await apiRequest<{ deployment: DeploymentRecord }>(`/api/websites/${id}/publish`, {
+      const res = await apiRequest<{
+        deployment: DeploymentRecord;
+        guardian?: {
+          preCheck?: { summary?: string };
+          postVerify?: { verified: boolean; rolledBack: boolean; reason: string };
+        };
+      }>(`/api/websites/${id}/publish`, {
         method: 'POST',
+        timeoutMs: 120_000,
         body: JSON.stringify({
           provider: pubProvider,
           branch: pubBranch,
@@ -1063,13 +1534,182 @@ export function WebsiteDetailPage() {
           notifyClient: notifyClientOnPublish,
         }),
       });
-      setNotice(`Published successfully to ${res.deployment.liveUrl}`);
+      if (res.guardian?.postVerify?.rolledBack) {
+        setError(`Post-publish health check failed: ${res.guardian.postVerify.reason}`);
+      } else {
+        setNotice(
+          res.deployment.liveUrl
+            ? `Published successfully to ${res.deployment.liveUrl}`
+            : 'Deployment pushed and recorded successfully.'
+        );
+      }
       await loadWebsite();
     } catch (err) {
-      setError(err instanceof Error ? err.message : 'Publishing failed.');
+      if (err instanceof ApiError && err.payload && typeof err.payload === 'object') {
+        const payload = err.payload as {
+          error?: string;
+          guardian?: { findings?: Array<{ title: string; blocked: boolean }> };
+        };
+        const blockers = payload.guardian?.findings?.filter((f) => f.blocked).map((f) => f.title) || [];
+        if (blockers.length > 0) {
+          setError(`${payload.error || 'Publish blocked'} (${blockers.slice(0, 3).join('; ')})`);
+        } else {
+          setError(err.message || 'Publishing failed.');
+        }
+      } else {
+        setError(err instanceof Error ? err.message : 'Publishing failed.');
+      }
       await loadWebsite();
     } finally {
       setPublishing(false);
+    }
+  };
+
+  const loadGuardianStatus = useCallback(async () => {
+    if (!id) return;
+    try {
+      const res = await apiRequest<WebsiteGuardianStatusResponse>(`/api/websites/${id}/guardian`, {
+        skipCacheFallback: true,
+      });
+      setGuardianStatus(res);
+    } catch {
+      // ignore if user role cannot access or transient error
+    }
+  }, [id]);
+
+  useEffect(() => {
+    loadGuardianStatus();
+  }, [loadGuardianStatus]);
+
+  const handleRunGuardianScan = async () => {
+    if (!id) return;
+    setGuardianBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiRequest<{ summary: string }>(`/api/websites/${id}/guardian/scan`, {
+        method: 'POST',
+        timeoutMs: 60_000,
+      });
+      setNotice(res.summary);
+      await Promise.all([loadWebsite(), loadGuardianStatus()]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Security check failed.');
+    } finally {
+      setGuardianBusy(false);
+    }
+  };
+
+  const handleToggleQuarantine = async (quarantine: boolean) => {
+    if (!id) return;
+    setQuarantineBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      await apiRequest(`/api/websites/${id}/guardian/quarantine`, {
+        method: 'POST',
+        body: JSON.stringify({
+          quarantine,
+          reason: quarantine ? 'Quarantined manually from Website Security Shield' : undefined,
+        }),
+      });
+      setNotice(
+        quarantine
+          ? 'Website quarantined: public serving and publishing are paused.'
+          : 'Quarantine lifted: website can serve live traffic and publish normally.'
+      );
+      await Promise.all([loadWebsite(), loadGuardianStatus()]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update quarantine status.');
+    } finally {
+      setQuarantineBusy(false);
+    }
+  };
+
+  const handleToggleGuardianProtection = async (enabled: boolean) => {
+    if (!id) return;
+    setError(null);
+    setNotice(null);
+    try {
+      await apiRequest(`/api/websites/${id}/guardian/settings`, {
+        method: 'PATCH',
+        body: JSON.stringify({ guardianEnabled: enabled }),
+      });
+      setNotice(
+        enabled
+          ? 'Automatic Site Guardian protection enabled.'
+          : 'Automatic Site Guardian blocking paused for this website.'
+      );
+      await Promise.all([loadWebsite(), loadGuardianStatus()]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update Site Guardian setting.');
+    }
+  };
+
+  const handleToggleAutoRestore = async (enabled: boolean) => {
+    if (!id) return;
+    setError(null);
+    setNotice(null);
+    try {
+      await apiRequest(`/api/websites/${id}/guardian/settings`, {
+        method: 'PATCH',
+        body: JSON.stringify({ autoRestoreEnabled: enabled }),
+      });
+      setNotice(
+        enabled
+          ? 'Automatic self-healing enabled: broken or tampered pages restore automatically.'
+          : 'Automatic self-healing paused for this website.'
+      );
+      await Promise.all([loadWebsite(), loadGuardianStatus()]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to update auto-restore setting.');
+    }
+  };
+
+  const handleRestoreNormalState = async () => {
+    if (!id) return;
+    setRestoreBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiRequest<{
+        restoredFilesCount: number;
+        removedFilesCount: number;
+        reason: string;
+      }>(`/api/websites/${id}/guardian/restore`, {
+        method: 'POST',
+        body: JSON.stringify({
+          reason: 'Administrator restored verified normal site state',
+        }),
+        timeoutMs: 60_000,
+      });
+      setNotice(
+        `Site restored to normal state (${res.restoredFilesCount} clean file(s) restored, ${res.removedFilesCount} extra file(s) removed).`
+      );
+      await Promise.all([loadWebsite(), loadGuardianStatus()]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Failed to restore website to normal state.');
+    } finally {
+      setRestoreBusy(false);
+    }
+  };
+
+  const handleLockNormalBaseline = async () => {
+    if (!id) return;
+    setBaselineBusy(true);
+    setError(null);
+    setNotice(null);
+    try {
+      const res = await apiRequest<{ message: string }>(`/api/websites/${id}/guardian/baseline`, {
+        method: 'POST',
+        timeoutMs: 60_000,
+      });
+      setNotice(res.message);
+      await Promise.all([loadWebsite(), loadGuardianStatus()]);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : 'Could not save verified normal baseline.');
+    } finally {
+      setBaselineBusy(false);
     }
   };
 
@@ -1079,12 +1719,15 @@ export function WebsiteDetailPage() {
     setError(null);
     setNotice(null);
     try {
-      const res = await apiRequest<{ deployment: DeploymentRecord }>(
+      const res = await apiRequest<{ deployment: DeploymentRecord; sourceSync?: SourceSyncResult }>(
         `/api/websites/${id}/deployments/${deploymentId}/rollback`,
         { method: 'POST' }
       );
       setConfirmRollbackId(null);
-      setNotice(`Rolled back live site to snapshot (${res.deployment.snapshotFileCount || 0} files restored).`);
+      applySyncFeedback(
+        `Rolled back live site to snapshot (${res.deployment.snapshotFileCount || 0} files restored).`,
+        res.sourceSync
+      );
       await loadWebsite();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Rollback failed.');
@@ -1100,16 +1743,36 @@ export function WebsiteDetailPage() {
     try {
       const res = await apiRequest<{
         verified: boolean;
+        propagationStatus: DomainPropagationStatus;
         hostname: string;
         targetHost: string;
+        acceptedTargets?: string[];
         cnameRecords: string[];
         aRecords: string[];
         message: string;
+        checkedAt?: string;
       }>(`/api/websites/${id}/verify-domain`, {
         method: 'POST',
         body: JSON.stringify({ domain: pubCustomDomain || siteDomain }),
       });
       setDnsCheckResult(res);
+      if (detail?.website.organizationId) {
+        await syncWebsiteDomainStatusToFirestore({
+          websiteId: id,
+          organizationId: detail.website.organizationId,
+          domainStatus: {
+            hostname: res.hostname,
+            targetHost: res.targetHost,
+            acceptedTargets: res.acceptedTargets || [res.targetHost],
+            cnameRecords: res.cnameRecords || [],
+            aRecords: res.aRecords || [],
+            verified: res.verified,
+            propagationStatus: res.propagationStatus,
+            message: res.message,
+            checkedAt: res.checkedAt || new Date().toISOString(),
+          },
+        }).catch(() => false);
+      }
       await loadWebsite();
     } catch (err) {
       setError(err instanceof Error ? err.message : 'Domain verification failed.');
@@ -1216,20 +1879,31 @@ export function WebsiteDetailPage() {
     }
   };
 
+  const previewContentOverrides = useMemo(
+    () => ({ ...loadedFileContents, ...draftContents }),
+    [loadedFileContents, draftContents]
+  );
+
   const draftPreviewHtml = useMemo(
-    () => (showPreview ? buildDraftPreviewHtml(files, draftContents, selectedFile) : ''),
-    [showPreview, files, draftContents, selectedFile]
+    () => (showPreview ? buildDraftPreviewHtml(files, previewContentOverrides, selectedFile) : ''),
+    [showPreview, files, previewContentOverrides, selectedFile]
   );
 
   const unpublishedCount = files.filter((f) => f.hasUnpublishedChanges).length;
   const visibleTabs = [
-    { id: 'overview', label: 'Overview' },
-    { id: 'editor', label: 'Source & Files' },
+    { id: 'overview', label: isAdminOrStaff ? 'Overview' : 'Overview & Uptime' },
+    { id: 'editor', label: isAdminOrStaff ? 'Source & Files' : 'Files & Preview' },
+    { id: 'secrets', label: 'Secrets' },
+    { id: 'databases', label: 'Databases' },
     ...(isAdminOrStaff || detail?.canInviteCollaborators
       ? [{ id: 'access', label: 'Access & Team' }]
       : []),
-    { id: 'github', label: 'GitHub' },
-    { id: 'publishing', label: 'Publishing' },
+    ...(isAdminOrStaff || canEditFiles
+      ? [
+          { id: 'github', label: 'GitHub' },
+          { id: 'publishing', label: 'Publishing' },
+        ]
+      : []),
   ];
 
   return (
@@ -1240,17 +1914,28 @@ export function WebsiteDetailPage() {
         { label: detail?.website.name || 'Website' },
       ]}
       action={
-        detail?.website.liveUrl ? (
-          <a
-            href={detail.website.liveUrl}
-            target="_blank"
-            rel="noopener noreferrer"
-            className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 whitespace-nowrap"
-          >
-            <span>Open Live Site</span>
-            <ExternalLink className="w-3.5 h-3.5" />
-          </a>
-        ) : undefined
+        <div className="flex flex-wrap items-center gap-2">
+          {!isAdminOrStaff && (
+            <Link
+              to="/portal/requests?new=1"
+              className="inline-flex items-center gap-1.5 px-3 py-2 text-xs font-semibold text-slate-700 border border-slate-300 bg-white rounded-lg hover:bg-slate-50 whitespace-nowrap"
+            >
+              <MessageSquarePlus className="w-3.5 h-3.5" />
+              <span>Request Change</span>
+            </Link>
+          )}
+          {detail?.website.liveUrl && (
+            <a
+              href={detail.website.liveUrl}
+              target="_blank"
+              rel="noopener noreferrer"
+              className="inline-flex items-center gap-1.5 px-3.5 py-2 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 whitespace-nowrap"
+            >
+              <span>Open Live Site</span>
+              <ExternalLink className="w-3.5 h-3.5" />
+            </a>
+          )}
+        </div>
       }
     >
       {loading ? (
@@ -1281,6 +1966,21 @@ export function WebsiteDetailPage() {
               <div className="flex items-center gap-3 flex-wrap">
                 <h1 className="text-2xl font-bold text-slate-900">{detail.website.name}</h1>
                 <StatusText status={detail.website.status} />
+                {detail.website.isQuarantined ? (
+                  <span className="px-2 py-0.5 text-[11px] font-bold bg-red-100 text-red-800 rounded">
+                    QUARANTINED
+                  </span>
+                ) : (
+                  <span
+                    className={`px-2 py-0.5 text-[11px] font-mono font-semibold rounded ${
+                      (detail.website.securityScore ?? 100) >= 85
+                        ? 'bg-emerald-50 text-emerald-700'
+                        : 'bg-amber-50 text-amber-800'
+                    }`}
+                  >
+                    Safety {detail.website.securityScore ?? 100}/100
+                  </span>
+                )}
               </div>
               <p className="text-xs text-slate-500">
                 {detail.client ? detail.client.businessName : 'Internal Agency Site'} ·{' '}
@@ -1289,6 +1989,12 @@ export function WebsiteDetailPage() {
                   {unpublishedCount > 0
                     ? `${unpublishedCount} unpublished draft file(s)`
                     : 'All saved files synced with latest publish'}
+                </span>
+                <span>
+                  {' '}·{' '}
+                  {detail.website.hideSecrets !== false
+                    ? 'Secrets protected'
+                    : 'Secret protection paused'}
                 </span>
                 {!isAdminOrStaff && (
                   <span> · Access: {canEditFiles ? 'Editor' : 'Viewer (Read-only)'}</span>
@@ -1314,6 +2020,36 @@ export function WebsiteDetailPage() {
             </div>
           </div>
 
+          {detail.website.isQuarantined && (
+            <div className="p-3.5 rounded-lg border border-red-300 bg-red-50 text-xs text-red-900 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <span>
+                <strong>Security Quarantine Active:</strong>{' '}
+                {detail.website.quarantineReason ||
+                  'Hosted traffic and publishing are paused to protect visitors.'}
+              </span>
+              {isAdminOrStaff && (
+                <div className="flex items-center gap-2 shrink-0">
+                  <button
+                    type="button"
+                    disabled={restoreBusy}
+                    onClick={handleRestoreNormalState}
+                    className="px-3 py-1.5 text-xs font-semibold text-white bg-blue-700 rounded-md hover:bg-blue-800 disabled:opacity-50"
+                  >
+                    {restoreBusy ? 'Restoring…' : 'Restore Normal State'}
+                  </button>
+                  <button
+                    type="button"
+                    disabled={quarantineBusy}
+                    onClick={() => handleToggleQuarantine(false)}
+                    className="px-3 py-1.5 text-xs font-semibold text-white bg-red-700 rounded-md hover:bg-red-800 disabled:opacity-50"
+                  >
+                    {quarantineBusy ? 'Releasing…' : 'Release Quarantine'}
+                  </button>
+                </div>
+              )}
+            </div>
+          )}
+
           {error && (
             <div className="p-3 rounded-lg border border-red-200 bg-red-50 text-sm text-red-700 break-words">
               {error}
@@ -1322,6 +2058,21 @@ export function WebsiteDetailPage() {
           {notice && (
             <div className="p-3 rounded-lg border border-emerald-200 bg-emerald-50 text-sm text-emerald-700 break-words">
               {notice}
+            </div>
+          )}
+
+          {!isAdminOrStaff && (
+            <div className="p-3.5 rounded-lg bg-blue-50/70 border border-blue-200 text-xs text-slate-700 flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+              <span>
+                Check if your website is online below, browse or download files under{' '}
+                <strong>Files &amp; Preview</strong>, or tap <strong>Request Change</strong> if you want your manager to update anything.
+              </span>
+              <Link
+                to="/portal"
+                className="font-semibold text-blue-700 hover:underline whitespace-nowrap shrink-0"
+              >
+                &larr; Back to Portal Home
+              </Link>
             </div>
           )}
 
@@ -1377,7 +2128,91 @@ export function WebsiteDetailPage() {
                           <option value="active">Active</option>
                           <option value="pending">Pending</option>
                           <option value="attention">Needs Attention</option>
+                          <option value="suspended">Suspended (Abuse / Policy)</option>
                           <option value="archived">Archived</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-xs font-medium text-slate-700 mb-1">Category</label>
+                        <select
+                          value={siteCategory}
+                          onChange={(e) => setSiteCategory(e.target.value)}
+                          className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                        >
+                          <option value="business">Business</option>
+                          <option value="ecommerce">E-Commerce</option>
+                          <option value="saas">SaaS / App</option>
+                          <option value="portfolio">Portfolio</option>
+                          <option value="landing">Landing Page</option>
+                          <option value="blog">Blog / Editorial</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-xs font-medium text-slate-700 mb-1">Hosting Provider</label>
+                        <select
+                          value={siteHostingProvider}
+                          onChange={(e) => setSiteHostingProvider(e.target.value)}
+                          className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                        >
+                          <option value="managed_hosting">WebManager Hosted</option>
+                          <option value="github_pages">GitHub Pages</option>
+                          <option value="vercel">Vercel</option>
+                          <option value="netlify">Netlify</option>
+                          <option value="cpanel">cPanel Shared / Reseller</option>
+                          <option value="vps">Dedicated / Cloud VPS</option>
+                          <option value="custom_domain">Custom Domain</option>
+                          <option value="other">Other</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-xs font-medium text-slate-700 mb-1">Hosting Type</label>
+                        <select
+                          value={siteHostingType}
+                          onChange={(e) => setSiteHostingType(e.target.value)}
+                          className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                        >
+                          <option value="managed">Managed</option>
+                          <option value="static">Static</option>
+                          <option value="serverless">Serverless</option>
+                          <option value="shared">Shared Hosting</option>
+                          <option value="vps">VPS / Dedicated</option>
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-xs font-medium text-slate-700 mb-1">Hosting Account</label>
+                        <select
+                          value={siteHostingAccountId}
+                          onChange={(e) => setSiteHostingAccountId(e.target.value)}
+                          className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
+                        >
+                          <option value="">Default / None</option>
+                          {hostingAccounts.map((acc) => (
+                            <option key={acc.id} value={acc.id}>
+                              {acc.accountLabel} ({acc.provider})
+                            </option>
+                          ))}
+                        </select>
+                      </div>
+                      <div>
+                        <label className="block text-xs font-medium text-slate-700 mb-1">Renewal / Expiry Date</label>
+                        <input
+                          type="date"
+                          value={siteExpiresAt}
+                          onChange={(e) => setSiteExpiresAt(e.target.value)}
+                          className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg font-mono"
+                        />
+                      </div>
+                      <div>
+                        <label className="block text-xs font-medium text-slate-700 mb-1">Uptime Interval (min)</label>
+                        <select
+                          value={siteMonitorInterval}
+                          onChange={(e) => setSiteMonitorInterval(e.target.value)}
+                          className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white font-mono"
+                        >
+                          <option value="1">1 min</option>
+                          <option value="5">5 min</option>
+                          <option value="15">15 min</option>
+                          <option value="60">60 min</option>
                         </select>
                       </div>
                     </div>
@@ -1532,6 +2367,130 @@ export function WebsiteDetailPage() {
                 </div>
 
                 <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-3">
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-sm font-bold text-slate-900 flex items-center gap-1.5">
+                      <ShieldCheck className="w-4 h-4 text-emerald-700" />
+                      <span>Site Guardian Shield</span>
+                    </h3>
+                    <span
+                      className={`font-mono text-xs font-bold ${
+                        (guardianStatus?.securityScore ?? detail.website.securityScore ?? 100) >= 85
+                          ? 'text-emerald-700'
+                          : 'text-amber-700'
+                      }`}
+                    >
+                      {guardianStatus?.securityScore ?? detail.website.securityScore ?? 100}/100
+                    </span>
+                  </div>
+                  <p className="text-xs text-slate-600">
+                    {guardianStatus?.lastGuardianSummary ||
+                      detail.website.lastGuardianSummary ||
+                      'Blocks malicious uploads/commits, prevents broken publishes, and auto-restores your verified normal state if tampered with or broken.'}
+                  </p>
+                  <div className="text-[11px] text-slate-500 flex flex-wrap gap-x-4 gap-y-1">
+                    <span>
+                      Normal Baseline:{' '}
+                      <strong className="text-slate-700">
+                        {guardianStatus?.verifiedBaselineAt || detail.website.verifiedBaselineAt
+                          ? `Verified (${new Date(
+                              (guardianStatus?.verifiedBaselineAt || detail.website.verifiedBaselineAt) as string
+                            ).toLocaleString()})`
+                          : 'Captured on first clean publish/scan'}
+                      </strong>
+                    </span>
+                    {(guardianStatus?.lastRestoredAt || detail.website.lastRestoredAt) && (
+                      <span>
+                        Last Restored:{' '}
+                        <strong className="text-slate-700">
+                          {new Date(
+                            (guardianStatus?.lastRestoredAt || detail.website.lastRestoredAt) as string
+                          ).toLocaleString()}
+                        </strong>
+                      </span>
+                    )}
+                  </div>
+                  {isAdminOrStaff && (
+                    <div className="space-y-2.5 pt-1">
+                      <label className="flex items-center gap-2 text-xs text-slate-700">
+                        <input
+                          type="checkbox"
+                          checked={(guardianStatus?.guardianEnabled ?? detail.website.guardianEnabled) !== false}
+                          onChange={(e) => handleToggleGuardianProtection(e.target.checked)}
+                          className="rounded border-slate-300"
+                        />
+                        <span>Auto-block malware, broken publishes &amp; auto-rollback</span>
+                      </label>
+                      <label className="flex items-center gap-2 text-xs text-slate-700">
+                        <input
+                          type="checkbox"
+                          checked={(guardianStatus?.autoRestoreEnabled ?? detail.website.autoRestoreEnabled) !== false}
+                          onChange={(e) => handleToggleAutoRestore(e.target.checked)}
+                          className="rounded border-slate-300"
+                        />
+                        <span>Auto-restore verified normal state if stolen or broken</span>
+                      </label>
+                      <div className="flex flex-wrap gap-2">
+                        <button
+                          type="button"
+                          disabled={guardianBusy}
+                          onClick={handleRunGuardianScan}
+                          className="px-3 py-1.5 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-50"
+                        >
+                          {guardianBusy ? 'Checking…' : 'Run Security & Breakage Check'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={restoreBusy}
+                          onClick={handleRestoreNormalState}
+                          className="px-3 py-1.5 text-xs font-semibold text-blue-700 border border-blue-200 bg-blue-50 rounded-lg hover:bg-blue-100 disabled:opacity-50"
+                        >
+                          {restoreBusy ? 'Restoring…' : 'Restore Normal State'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={baselineBusy}
+                          onClick={handleLockNormalBaseline}
+                          className="px-3 py-1.5 text-xs font-semibold text-slate-700 border border-slate-300 bg-white rounded-lg hover:bg-slate-50 disabled:opacity-50"
+                        >
+                          {baselineBusy ? 'Saving…' : 'Lock Normal Baseline'}
+                        </button>
+                        <button
+                          type="button"
+                          disabled={quarantineBusy}
+                          onClick={() => handleToggleQuarantine(!detail.website.isQuarantined)}
+                          className={`px-3 py-1.5 text-xs font-semibold rounded-lg border disabled:opacity-50 ${
+                            detail.website.isQuarantined
+                              ? 'text-emerald-700 border-emerald-200 bg-emerald-50 hover:bg-emerald-100'
+                              : 'text-red-700 border-red-200 bg-red-50 hover:bg-red-100'
+                          }`}
+                        >
+                          {detail.website.isQuarantined ? 'Release Quarantine' : 'Quarantine Site'}
+                        </button>
+                      </div>
+                    </div>
+                  )}
+                  {guardianStatus && guardianStatus.scans.length > 0 && guardianStatus.scans[0].findingsJson.length > 0 && (
+                    <div className="pt-2 border-t border-slate-100 space-y-1">
+                      <p className="text-[11px] font-semibold text-slate-500">Latest Findings</p>
+                      {guardianStatus.scans[0].findingsJson.slice(0, 4).map((f) => (
+                        <div key={f.id} className="text-[11px] text-slate-700 flex items-start justify-between gap-2">
+                          <span className="truncate">{f.title}</span>
+                          <span
+                            className={`uppercase font-mono text-[10px] shrink-0 ${
+                              f.severity === 'critical' || f.severity === 'high'
+                                ? 'text-red-700 font-bold'
+                                : 'text-amber-700'
+                            }`}
+                          >
+                            {f.severity}
+                          </span>
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-3">
                   <h3 className="text-sm font-bold text-slate-900">Source &amp; Repository Status</h3>
                   <div className="text-sm space-y-2 text-slate-600">
                     <div className="flex justify-between">
@@ -1556,7 +2515,19 @@ export function WebsiteDetailPage() {
                 </div>
 
                 <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-3">
-                  <h3 className="text-sm font-bold text-slate-900">Recent Deployments</h3>
+                  <div className="flex items-center justify-between gap-2">
+                    <h3 className="text-sm font-bold text-slate-900">Recent Deployments</h3>
+                    {isAdminOrStaff && (
+                      <div className="flex items-center gap-3 text-xs">
+                        <Link to="/dashboard/deployments" className="font-semibold text-blue-700 hover:underline">
+                          Pipeline Center
+                        </Link>
+                        <Link to="/dashboard/backups" className="font-semibold text-slate-600 hover:text-slate-900">
+                          Backups
+                        </Link>
+                      </div>
+                    )}
+                  </div>
                   {detail.deployments.length === 0 ? (
                     <p className="text-xs text-slate-500">No deployments recorded yet.</p>
                   ) : (
@@ -1567,6 +2538,82 @@ export function WebsiteDetailPage() {
                             {new Date(dep.createdAt).toLocaleString()}
                           </span>
                           <StatusText status={dep.status} />
+                        </div>
+                      ))}
+                    </div>
+                  )}
+                </div>
+
+                <div className="bg-white border border-slate-200 rounded-xl p-6 space-y-3">
+                  <h3 className="text-sm font-bold text-slate-900">Maintenance Records</h3>
+                  {isAdminOrStaff && (
+                    <form onSubmit={handleLogMaintenance} className="space-y-2 pb-3 border-b border-slate-100">
+                      <div className="grid grid-cols-1 sm:grid-cols-3 gap-2">
+                        <input
+                          type="text"
+                          required
+                          value={maintTitle}
+                          onChange={(e) => setMaintTitle(e.target.value)}
+                          placeholder="Patch / Update summary"
+                          className="sm:col-span-2 px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg"
+                        />
+                        <select
+                          value={maintCategory}
+                          onChange={(e) => setMaintCategory(e.target.value as typeof maintCategory)}
+                          className="px-2 py-1.5 text-xs border border-slate-300 rounded-lg bg-white"
+                        >
+                          <option value="update">Update</option>
+                          <option value="security_patch">Security Patch</option>
+                          <option value="performance">Performance</option>
+                          <option value="content">Content</option>
+                          <option value="backup">Backup</option>
+                        </select>
+                      </div>
+                      <div className="flex gap-2">
+                        <input
+                          type="text"
+                          required
+                          value={maintNotes}
+                          onChange={(e) => setMaintNotes(e.target.value)}
+                          placeholder="Details of work completed..."
+                          className="flex-1 px-2.5 py-1.5 text-xs border border-slate-300 rounded-lg"
+                        />
+                        <input
+                          type="number"
+                          min={1}
+                          value={maintDuration}
+                          onChange={(e) => setMaintDuration(e.target.value)}
+                          className="w-16 px-2 py-1.5 text-xs font-mono border border-slate-300 rounded-lg"
+                          title="Duration in minutes"
+                        />
+                        <button
+                          type="submit"
+                          disabled={savingMaint}
+                          className="px-3 py-1.5 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-50"
+                        >
+                          {savingMaint ? 'Saving…' : 'Log'}
+                        </button>
+                      </div>
+                    </form>
+                  )}
+                  {maintenanceLogs.length === 0 ? (
+                    <p className="text-xs text-slate-500">No maintenance tasks logged yet.</p>
+                  ) : (
+                    <div className="divide-y divide-slate-100 max-h-56 overflow-y-auto">
+                      {maintenanceLogs.map((rec) => (
+                        <div key={rec.id} className="py-2 text-xs space-y-0.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="font-semibold text-slate-900">
+                              <span className="uppercase font-mono text-[10px] px-1.5 py-0.5 bg-slate-100 rounded mr-1.5">
+                                {rec.category.replace('_', ' ')}
+                              </span>
+                              {rec.title}
+                            </span>
+                            <span className="font-mono text-[11px] text-slate-500 shrink-0">
+                              {rec.durationMinutes}m · {new Date(rec.performedAt).toLocaleDateString()}
+                            </span>
+                          </div>
+                          <p className="text-slate-600">{rec.notes}</p>
                         </div>
                       ))}
                     </div>
@@ -1599,13 +2646,24 @@ export function WebsiteDetailPage() {
                     </span>
                     <button
                       type="button"
+                      disabled={exportingZip}
                       onClick={handleExportZip}
-                      className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-slate-700 bg-white border border-slate-200 rounded hover:bg-slate-100 whitespace-nowrap"
+                      className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-slate-700 bg-white border border-slate-200 rounded hover:bg-slate-100 disabled:opacity-60 whitespace-nowrap"
                     >
                       <Download className="w-3 h-3" />
-                      <span>Export .zip</span>
+                      <span>{exportingZip ? 'Exporting...' : 'Export .zip'}</span>
                     </button>
                   </div>
+                  {(detail.repository || detail.website.repositoryUrl?.toLowerCase().includes('github.com')) && (
+                    <div className="flex items-center gap-1.5 text-[11px] text-emerald-800 bg-emerald-50 border border-emerald-200 rounded px-2 py-1">
+                      <GitBranch className="w-3 h-3 shrink-0" />
+                      <span className="truncate font-mono">
+                        {detail.repository
+                          ? `Auto-sync -> ${detail.repository.repoOwner}/${detail.repository.repoName}@${detail.repository.defaultBranch}`
+                          : `Auto-sync enabled (${detail.website.repositoryUrl})`}
+                      </span>
+                    </div>
+                  )}
                   {canEditFiles && (
                     <div className="flex flex-wrap items-center gap-1.5">
                       <button
@@ -1773,6 +2831,18 @@ export function WebsiteDetailPage() {
                             <span className="font-mono truncate">{file.path}</span>
                           </div>
                           <div className="flex items-center gap-1 shrink-0">
+                            {file.isSensitiveFile || (file.secretCount ?? 0) > 0 ? (
+                              <span
+                                title={
+                                  file.secretsMasked
+                                    ? 'Secrets masked for protection'
+                                    : `${file.secretCount || 1} secret item(s) protected on publish/export`
+                                }
+                                className="inline-flex items-center gap-0.5 text-[11px] text-amber-700 font-sans"
+                              >
+                                <Lock className="w-3 h-3" />
+                              </span>
+                            ) : null}
                             {dirty ? (
                               <span className="text-[11px] text-amber-700 font-sans">Unsaved</span>
                             ) : file.hasUnpublishedChanges ? (
@@ -1879,6 +2949,14 @@ export function WebsiteDetailPage() {
                         >
                           <Smartphone className="w-3.5 h-3.5" />
                         </button>
+                        <button
+                          type="button"
+                          title="Reload Preview"
+                          onClick={() => setPreviewNonce((n) => n + 1)}
+                          className="p-1 rounded text-slate-600 hover:bg-slate-100"
+                        >
+                          <RefreshCw className={`w-3.5 h-3.5 ${loadingPreviewAssets ? 'animate-spin' : ''}`} />
+                        </button>
                       </div>
                     )}
                     <button
@@ -1913,14 +2991,23 @@ export function WebsiteDetailPage() {
                 <div className={`flex-1 min-h-[540px] grid ${showPreview ? 'grid-cols-1 xl:grid-cols-2' : 'grid-cols-1'}`}>
                   <div className={showPreview ? 'border-b xl:border-b-0 xl:border-r border-slate-200' : ''}>
                     {selectedFile ? (
-                      isBinaryImageFile(selectedFile.name) || activeContent.startsWith('data:image/') ? (
+                      loadingFileContentId === selectedFile.id ? (
+                        <div className="h-[560px] bg-slate-50 p-6 flex flex-col items-center justify-center gap-3 text-center">
+                          <RefreshCw className="w-5 h-5 text-slate-400 animate-spin" />
+                          <p className="text-xs text-slate-600">Loading {selectedFile.path}...</p>
+                        </div>
+                      ) : isBinaryImageFile(selectedFile.name) || activeContent.startsWith('data:image/') ? (
                         <div className="h-[560px] bg-slate-50 p-6 flex flex-col items-center justify-center gap-4">
                           <div className="max-w-full max-h-[380px] bg-white border border-slate-200 rounded-xl p-4 flex items-center justify-center overflow-hidden">
-                            <img
-                              src={activeContent}
-                              alt={selectedFile.path}
-                              className="max-w-full max-h-[340px] object-contain"
-                            />
+                            {activeContent ? (
+                              <img
+                                src={activeContent}
+                                alt={selectedFile.path}
+                                className="max-w-full max-h-[340px] object-contain"
+                              />
+                            ) : (
+                              <p className="text-xs text-slate-500">Preview unavailable. Use Download below.</p>
+                            )}
                           </div>
                           <div className="text-center space-y-2">
                             <p className="text-xs font-mono font-semibold text-slate-900">
@@ -2042,12 +3129,19 @@ export function WebsiteDetailPage() {
 
                   {showPreview && (
                     <div className="bg-slate-100 p-4 flex flex-col items-center justify-start overflow-auto min-h-[400px]">
+                      {loadingPreviewAssets && (
+                        <div className="w-full mb-2 flex items-center gap-2 text-xs text-slate-600">
+                          <RefreshCw className="w-3.5 h-3.5 animate-spin text-blue-700" />
+                          <span>Loading large preview assets…</span>
+                        </div>
+                      )}
                       <div
                         className={`bg-white border border-slate-200 rounded-lg overflow-hidden h-[520px] transition-all ${
                           previewViewport === 'mobile' ? 'w-[375px] max-w-full' : 'w-full'
                         }`}
                       >
                         <iframe
+                          key={previewNonce}
                           title="Draft Website Preview"
                           sandbox="allow-scripts allow-forms"
                           srcDoc={draftPreviewHtml}
@@ -2520,10 +3614,10 @@ export function WebsiteDetailPage() {
                           type="button"
                           disabled={ghBusy}
                           onClick={handlePullFromGitHub}
-                          className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold text-slate-900 border border-slate-300 rounded-lg hover:bg-slate-50"
+                          className="w-full inline-flex items-center justify-center gap-2 px-4 py-2.5 text-xs font-semibold text-slate-900 border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-60"
                         >
-                          <CloudUpload className="w-4 h-4" />
-                          <span>Pull Files from GitHub</span>
+                          <CloudUpload className="w-4 h-4 shrink-0" />
+                          <span>{ghBusy ? (ghProgressText || 'Pulling from GitHub...') : 'Pull Files from GitHub'}</span>
                         </button>
 
                         <div className="pt-3 border-t border-slate-200 space-y-3">
@@ -2541,8 +3635,109 @@ export function WebsiteDetailPage() {
                             onClick={handleCommitToGitHub}
                             className="w-full px-4 py-2.5 text-xs font-semibold text-white bg-slate-900 rounded-lg hover:bg-slate-800 disabled:opacity-60"
                           >
-                            Commit Source Files to GitHub
+                            {ghBusy ? 'Syncing with GitHub...' : 'Commit Source Files to GitHub'}
                           </button>
+                        </div>
+
+                        <div className="pt-3 border-t border-slate-200 space-y-2.5">
+                          <div className="flex items-center justify-between gap-2">
+                            <span className="text-xs font-bold text-slate-900">
+                              Incoming Auto-Pull Webhook
+                            </span>
+                            <span
+                              className={`text-[11px] font-semibold ${
+                                detail.repository.webhookEnabled ? 'text-emerald-700' : 'text-slate-500'
+                              }`}
+                            >
+                              {detail.repository.webhookEnabled ? 'Enabled' : 'Disabled'}
+                            </span>
+                          </div>
+                          <p className="text-[11px] text-slate-600">
+                            Automatically pull commits pushed directly to{' '}
+                            <span className="font-mono">{detail.repository.defaultBranch}</span> on GitHub
+                            into this workspace.
+                          </p>
+                          {detail.repository.lastWebhookAt && (
+                            <p className="text-[11px] font-mono text-slate-500">
+                              Last webhook: {new Date(detail.repository.lastWebhookAt).toLocaleString()} (
+                              {detail.repository.lastWebhookStatus || 'ok'})
+                            </p>
+                          )}
+
+                          <div className="flex items-center gap-2">
+                            <button
+                              type="button"
+                              disabled={webhookBusy || ghBusy}
+                              onClick={handleConfigureWebhook}
+                              className="flex-1 px-3 py-2 text-xs font-semibold text-slate-900 border border-slate-300 rounded-lg hover:bg-slate-50 disabled:opacity-60"
+                            >
+                              {webhookBusy
+                                ? 'Generating Secret…'
+                                : detail.repository.webhookEnabled
+                                  ? 'Rotate Webhook Secret'
+                                  : 'Enable Auto-Pull Webhook'}
+                            </button>
+                            {detail.repository.webhookEnabled && (
+                              <button
+                                type="button"
+                                disabled={webhookBusy || ghBusy}
+                                onClick={handleDisableWebhook}
+                                className="px-3 py-2 text-xs font-semibold text-red-700 border border-red-200 rounded-lg hover:bg-red-50 disabled:opacity-60"
+                              >
+                                Disable
+                              </button>
+                            )}
+                          </div>
+
+                          {generatedWebhookInfo && (
+                            <div className="p-3 rounded-lg bg-amber-50/70 border border-amber-200 space-y-2 text-[11px] text-slate-800">
+                              <p className="font-semibold text-amber-950">
+                                Add in GitHub → Settings → Webhooks (secret shown once)
+                              </p>
+                              <div>
+                                <p className="text-slate-600 mb-0.5">Payload URL (application/json, push event):</p>
+                                <div className="flex items-center gap-1.5 bg-white border border-amber-200 rounded px-2 py-1">
+                                  <span className="font-mono text-[10px] break-all flex-1">
+                                    {generatedWebhookInfo.webhookUrl}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      navigator.clipboard
+                                        ?.writeText(generatedWebhookInfo.webhookUrl)
+                                        .catch(() => {});
+                                      setNotice('Webhook URL copied.');
+                                    }}
+                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 border border-slate-200 rounded hover:bg-slate-50 shrink-0"
+                                  >
+                                    <Copy className="w-2.5 h-2.5" />
+                                    <span>Copy</span>
+                                  </button>
+                                </div>
+                              </div>
+                              <div>
+                                <p className="text-slate-600 mb-0.5">Signing Secret:</p>
+                                <div className="flex items-center gap-1.5 bg-white border border-amber-200 rounded px-2 py-1">
+                                  <span className="font-mono text-[10px] break-all flex-1">
+                                    {generatedWebhookInfo.webhookSecret}
+                                  </span>
+                                  <button
+                                    type="button"
+                                    onClick={() => {
+                                      navigator.clipboard
+                                        ?.writeText(generatedWebhookInfo.webhookSecret)
+                                        .catch(() => {});
+                                      setNotice('Webhook signing secret copied.');
+                                    }}
+                                    className="inline-flex items-center gap-1 px-1.5 py-0.5 text-[10px] font-semibold text-slate-700 border border-slate-200 rounded hover:bg-slate-50 shrink-0"
+                                  >
+                                    <Copy className="w-2.5 h-2.5" />
+                                    <span>Copy</span>
+                                  </button>
+                                </div>
+                              </div>
+                            </div>
+                          )}
                         </div>
                       </>
                     )}
@@ -2567,34 +3762,112 @@ export function WebsiteDetailPage() {
                     <select
                       value={pubProvider}
                       disabled={!isAdminOrStaff}
-                      onChange={(e) =>
-                        setPubProvider(
-                          e.target.value as 'managed_hosting' | 'github_pages' | 'custom_domain' | 'other'
-                        )
-                      }
+                      onChange={(e) => {
+                        const next = e.target.value as
+                          | 'managed_hosting'
+                          | 'github_pages'
+                          | 'vercel'
+                          | 'custom_domain'
+                          | 'other';
+                        setPubProvider(next);
+                        if (next === 'vercel' && pubBranch === 'gh-pages') {
+                          setPubBranch('main');
+                        }
+                      }}
                       className="w-full px-3 py-2 text-sm border border-slate-300 rounded-lg bg-white"
                     >
                       <option value="managed_hosting">WebManager Hosted (Instant Live URL)</option>
+                      <option value="vercel">Vercel (GitHub Auto-Deploy)</option>
                       <option value="github_pages">GitHub Pages</option>
                       <option value="custom_domain">Custom Domain (External DNS)</option>
                       <option value="other">Other Provider Adapter</option>
                     </select>
                   </div>
 
-                  {pubProvider === 'managed_hosting' && (
-                    <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 space-y-1.5 text-xs text-slate-600">
-                      <p className="font-semibold text-slate-900">Built-In Static Hosting Ready</p>
-                      <p>
-                        No GitHub account or external host required. Publishing snapshots all saved files in Source
-                        &amp; Files and serves them immediately at:
+                  {pubProvider === 'vercel' ? (
+                    <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 space-y-2 text-xs text-slate-600">
+                      <p className="font-semibold text-slate-900">
+                        Vercel Hosting (GitHub Auto-Deploy)
                       </p>
-                      <p className="font-mono text-slate-900 break-all">
-                        {window.location.origin}/sites/{detail.website.id}/
+                      <p>
+                        Vercel builds and hosts your app directly from GitHub. Publishing here pushes workspace changes in a single commit without overwriting your live Vercel URL with static <span className="font-mono">/s/</span> hosting.
+                      </p>
+                      {detail.website.liveUrl && !detail.website.liveUrl.includes('/s/') ? (
+                        <div className="flex items-center justify-between gap-2 bg-white border border-slate-200 rounded-md px-2.5 py-1.5">
+                          <span className="font-mono text-slate-900 break-all">{detail.website.liveUrl}</span>
+                          <button
+                            type="button"
+                            onClick={() => {
+                              navigator.clipboard?.writeText(detail.website.liveUrl || '').catch(() => {});
+                              setNotice('Vercel live URL copied.');
+                            }}
+                            className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-slate-700 border border-slate-200 rounded hover:bg-slate-50 shrink-0"
+                          >
+                            <Copy className="w-3 h-3" />
+                            <span>Copy</span>
+                          </button>
+                        </div>
+                      ) : (
+                        <p className="text-[11px] text-amber-800 bg-amber-50 border border-amber-200 rounded px-2.5 py-1.5">
+                          Enter your Vercel deployment URL (for example, <span className="font-mono">https://skillforge-delta-nine.vercel.app/</span>) in <strong>Overview &rarr; Live Website URL</strong> so <strong>Open Live Site</strong> and uptime monitoring point directly to Vercel.
+                        </p>
+                      )}
+                      {!detail.repository && (
+                        <p className="text-[11px] text-slate-500">
+                          Optional: link your repository under <strong>GitHub &amp; Sync</strong> to push edits from WebManager Pro to Vercel automatically.
+                        </p>
+                      )}
+                    </div>
+                  ) : pubProvider !== 'github_pages' ? (
+                    <div className="p-3.5 rounded-lg bg-slate-50 border border-slate-200 space-y-2 text-xs text-slate-600">
+                      <p className="font-semibold text-slate-900">
+                        {detail.website.lastPublishedAt && detail.website.hostingProvider !== 'github_pages'
+                          ? 'Built-In Static Hosting Live'
+                          : 'Built-In Static Hosting Ready'}
+                      </p>
+                      <p>
+                        {detail.website.lastPublishedAt && detail.website.hostingProvider !== 'github_pages'
+                          ? 'Your published files are live at this short link:'
+                          : 'Click Publish Now below to snapshot your saved files and activate this short link:'}
+                      </p>
+                      {(() => {
+                        const slug =
+                          (detail.website.name || 'site')
+                            .toLowerCase()
+                            .replace(/[^a-z0-9]+/g, '-')
+                            .replace(/^-+|-+$/g, '')
+                            .slice(0, 48) || 'site';
+                        const shortUrl = detail.hostingRootDomain
+                          ? `https://${slug}.${detail.hostingRootDomain}/`
+                          : `${window.location.origin}/s/${slug}/`;
+                        return (
+                          <div className="flex items-center justify-between gap-2 bg-white border border-slate-200 rounded-md px-2.5 py-1.5">
+                            <span className="font-mono text-slate-900 break-all">{shortUrl}</span>
+                            <button
+                              type="button"
+                              onClick={() => {
+                                navigator.clipboard?.writeText(shortUrl).catch(() => {});
+                                setNotice('Short hosted URL copied.');
+                              }}
+                              className="inline-flex items-center gap-1 px-2 py-1 text-[11px] font-semibold text-slate-700 border border-slate-200 rounded hover:bg-slate-50 shrink-0"
+                            >
+                              <Copy className="w-3 h-3" />
+                              <span>Copy</span>
+                            </button>
+                          </div>
+                        );
+                      })()}
+                      <p className="text-[11px] text-slate-500">
+                        Publishes any website directly without requiring GitHub. Add a Custom Domain below to serve on your own branded domain.
                       </p>
                     </div>
-                  )}
+                  ) : !detail.repository ? (
+                    <div className="p-3 rounded-lg bg-amber-50 border border-amber-200 text-xs text-amber-800">
+                      No GitHub repository is linked to this website — clicking <strong>Publish Now</strong> will publish directly to WebManager Hosted instead.
+                    </div>
+                  ) : null}
 
-                  {pubProvider === 'github_pages' && (
+                  {(pubProvider === 'github_pages' || pubProvider === 'vercel') && (
                     <div>
                       <label className="block text-xs font-medium text-slate-700 mb-1">Deploy Branch</label>
                       <input
@@ -2605,6 +3878,7 @@ export function WebsiteDetailPage() {
                         disabled={!isAdminOrStaff}
                         value={pubBranch}
                         onChange={(e) => setPubBranch(e.target.value)}
+                        placeholder={pubProvider === 'vercel' ? 'main' : 'gh-pages'}
                         className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
                       />
                     </div>
@@ -2612,7 +3886,7 @@ export function WebsiteDetailPage() {
 
                   <div>
                     <label className="block text-xs font-medium text-slate-700 mb-1">
-                      Custom Domain {pubProvider === 'managed_hosting' ? '(Optional reference)' : ''}
+                      Custom Domain {pubProvider === 'managed_hosting' || pubProvider === 'vercel' ? '(Optional)' : ''}
                     </label>
                     <input
                       type="text"
@@ -2622,7 +3896,7 @@ export function WebsiteDetailPage() {
                       disabled={!isAdminOrStaff}
                       value={pubCustomDomain}
                       onChange={(e) => setPubCustomDomain(e.target.value)}
-                      placeholder="www.clientdomain.com"
+                      placeholder={pubProvider === 'vercel' ? 'app.yourdomain.com (optional)' : 'www.clientdomain.com'}
                       className="w-full px-3 py-2 text-sm font-mono border border-slate-300 rounded-lg"
                     />
                   </div>
@@ -2678,16 +3952,26 @@ export function WebsiteDetailPage() {
                       </button>
                     )}
                   </div>
-                  <p className="text-xs text-slate-600">
-                    Point a <span className="font-mono">CNAME</span> record for{' '}
-                    <span className="font-mono text-slate-900">
-                      {pubCustomDomain || siteDomain || 'your-domain.com'}
-                    </span>{' '}
-                    to <span className="font-mono text-slate-900">{window.location.hostname}</span>.
-                  </p>
+                  {pubProvider === 'vercel' ? (
+                    <p className="text-xs text-slate-600">
+                      Using a <span className="font-mono">*.vercel.app</span> domain works automatically. For a custom domain on Vercel, add an <span className="font-mono">A</span> record to <span className="font-mono text-slate-900">76.76.21.21</span> (root) or a <span className="font-mono">CNAME</span> for{' '}
+                      <span className="font-mono text-slate-900">
+                        {pubCustomDomain || siteDomain || 'www.yourdomain.com'}
+                      </span>{' '}
+                      to <span className="font-mono text-slate-900">cname.vercel-dns.com</span>, and attach it in Vercel Project Settings &rarr; Domains.
+                    </p>
+                  ) : (
+                    <p className="text-xs text-slate-600">
+                      Point a <span className="font-mono">CNAME</span> record for{' '}
+                      <span className="font-mono text-slate-900">
+                        {pubCustomDomain || siteDomain || 'your-domain.com'}
+                      </span>{' '}
+                      to <span className="font-mono text-slate-900">{window.location.hostname}</span>.
+                    </p>
+                  )}
                   {(dnsCheckResult || detail.deploymentConfig?.domainVerificationResult) && (
                     <div
-                      className={`p-3 rounded-lg border text-xs break-words ${
+                      className={`p-3 rounded-lg border text-xs break-words space-y-1.5 ${
                         (dnsCheckResult ? dnsCheckResult.verified : detail.deploymentConfig?.domainVerified)
                           ? 'bg-emerald-50 border-emerald-200 text-emerald-800'
                           : 'bg-slate-50 border-slate-200 text-slate-700'
@@ -2698,9 +3982,31 @@ export function WebsiteDetailPage() {
                           ? 'DNS Verified'
                           : 'DNS Check Result'}
                       </p>
-                      <p className="mt-0.5">
+                      <p>
                         {dnsCheckResult?.message || detail.deploymentConfig?.domainVerificationResult}
                       </p>
+                      {((dnsCheckResult?.cnameRecords ??
+                        detail.deploymentConfig?.domainDnsRecordsJson?.cnameRecords) || []).length > 0 && (
+                        <p className="font-mono text-[11px]">
+                          CNAME:{' '}
+                          {(
+                            dnsCheckResult?.cnameRecords ??
+                            detail.deploymentConfig?.domainDnsRecordsJson?.cnameRecords ??
+                            []
+                          ).join(', ')}
+                        </p>
+                      )}
+                      {((dnsCheckResult?.aRecords ??
+                        detail.deploymentConfig?.domainDnsRecordsJson?.aRecords) || []).length > 0 && (
+                        <p className="font-mono text-[11px] tabular-nums">
+                          A:{' '}
+                          {(
+                            dnsCheckResult?.aRecords ??
+                            detail.deploymentConfig?.domainDnsRecordsJson?.aRecords ??
+                            []
+                          ).join(', ')}
+                        </p>
+                      )}
                     </div>
                   )}
                 </div>
@@ -2791,6 +4097,28 @@ export function WebsiteDetailPage() {
               </div>
             </div>
           )}
+
+          {activeTab === 'secrets' && (
+            <WebsiteSecretsPanel
+              websiteId={detail.website.id}
+              isAdminOrStaff={isAdminOrStaff}
+              onHideSecretsChanged={(nextHideSecrets) =>
+                setDetail((prev) =>
+                  prev
+                    ? { ...prev, website: { ...prev.website, hideSecrets: nextHideSecrets } }
+                    : prev
+                )
+              }
+              onFilesUpdated={loadWebsite}
+            />
+          )}
+
+          {activeTab === 'databases' && (
+            <WebsiteDatabasesPanel
+              websiteId={detail.website.id}
+              isAdminOrStaff={isAdminOrStaff}
+            />
+          )}
         </div>
       )}
 
@@ -2846,6 +4174,15 @@ export function WebsiteDetailPage() {
                   </div>
                 )}
                 <div className="flex justify-end gap-2">
+                  <button
+                    type="button"
+                    disabled={exportingZip}
+                    onClick={handleExportZip}
+                    className="inline-flex items-center gap-1.5 px-4 py-2 text-sm font-semibold text-slate-700 border border-slate-300 bg-white rounded-lg hover:bg-slate-50 disabled:opacity-60"
+                  >
+                    <Download className="w-4 h-4" />
+                    <span>{exportingZip ? 'Exporting...' : 'Export .zip'}</span>
+                  </button>
                   <button
                     type="button"
                     onClick={() => setShowUrlImportModal(false)}
